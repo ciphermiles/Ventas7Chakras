@@ -1,6 +1,6 @@
 # Ventas 7 Chakras · Actualización v20
 
-**Estado de la actualización**. La interfaz y el servicio de Supabase se publican juntos. La versión 19 en uso guarda directamente en las tablas. **No integrar en la rama de publicación hasta validar la nueva función y coordinar el cambio de permisos en la base.** No ejecutes los scripts de pruebas en la tienda en uso.
+La aplicación usa el servicio `pos-v20`. La preparación de la base se separa de la activación para que las cajas de una versión anterior puedan terminar sus operaciones antes de cambiar de sistema. Conserva un respaldo verificable y evita ejecutar los scripts de demostración en el proyecto en uso.
 
 - [Manual de ventas, caja y autorizaciones](MANUAL_USO_CLIENTE.md)
 - [Preparación de Supabase y cambio de versión](GUIA_SEGURIDAD_SUPABASE.md)
@@ -39,7 +39,7 @@ La demostración guarda datos ficticios en el navegador y usa comunicación loca
 **No ejecutes los SQL de este paquete en el proyecto en uso.** El cliente v19 escribe directamente en las tablas. La migración de prueba restringe esos accesos y requiere el servicio v20. Mezclar ambas versiones dejaría equipos antiguos sin posibilidad de guardar. El archivo `00` crea tablas desde cero y está diseñado para fallar si ya existen.
 
 1. Crea un proyecto de pruebas vacío de Supabase y deshabilita el registro público de usuarios. Confirma que es un proyecto distinto al de la tienda. No copies datos privados, claves ni sesiones de producción.
-2. En el editor SQL de ese proyecto ejecuta en orden `supabase/00-tienda-ficticia.sql` y `supabase/01-pruebas.sql`. Verifica que `pos_v20_clock` se encuentre en la publicación `supabase_realtime`. Si la publicación no existe, la consulta periódica sirve de respaldo. Consulta la [guía de cambios de PostgreSQL de Supabase](https://supabase.com/docs/guides/realtime/postgres-changes).
+2. En el editor SQL de ese proyecto ejecuta en orden `supabase/00-tienda-ficticia.sql`, `supabase/01-pruebas.sql` y `supabase/02-activar.sql`. Verifica que `pos_v20_clock` se encuentre en la publicación `supabase_realtime`. Si la publicación no existe, la consulta periódica sirve de respaldo. Consulta la [guía de cambios de PostgreSQL de Supabase](https://supabase.com/docs/guides/realtime/postgres-changes).
 3. En Authentication crea y confirma las cuentas de prueba `master@ventas7chakras.local`, `admin@ventas7chakras.local`, `supervisor1@ventas7chakras.local`, `vendedor@ventas7chakras.local` y `vendedor2@ventas7chakras.local`. Asigna contraseñas de prueba únicas. Los alias son la parte anterior a la arroba. Las cuentas de esta instalación parten sin ventas ni cajas abiertas.
 4. Desde la raíz del repositorio, con la CLI de Supabase configurada para tu entorno, despliega **solo** la función en el proyecto de pruebas. Sustituye el identificador del ejemplo.
 
@@ -66,13 +66,13 @@ node tests/navegador.cjs ./Prueba-7-Chakras.html
 ```
 
 - La prueba funcional se ejecutó tanto en memoria como con PostgreSQL local mediante PGlite. Incluyó dos ventas simultáneas, intento concurrente de consumir un token, vencimiento, destinatario, operación equivocada, permiso retirado, reembolso, clave fija, cambio de día y respaldo.
-- La prueba de integración ejecutó los dos scripts y la entrada HTTP usando servicios de Auth y PostgREST simulados. Incluyó apertura, venta, token para un vendedor, corte y cambio de alias. La migración también se probó dos veces sobre una estructura equivalente a la de v19.
+- La prueba de integración ejecutó los tres scripts y la entrada HTTP usando servicios de Auth y PostgREST simulados. Incluyó apertura, venta, token para un vendedor, corte y cambio de alias. La migración también se probó dos veces sobre una estructura equivalente a la de v19.
 - En Chrome se probaron cuatro sesiones, recarga, llegada de una autorización durante la captura de un folio, registro de gasto, devolución, cierres por token y clave, filtros y alta de tipo de producto. Se revisaron 11 secciones y el formulario de producto en 11 combinaciones de tamaño y escala. Se midió el ancho general, los controles fuera de pantalla y la posición de los botones del menú. Se revisaron capturas de escritorio y celular simulado.
 - Los tamaños probados van de 320 a 1440 px. Para aproximar zoom de escritorio de 125 %, 150 % y 200 % sobre 1280 × 720 se usaron áreas útiles de 1024 × 576, 853 × 480 y 640 × 360. También se amplió el texto al 125 % y 140 %. La prueba táctil utilizó perfiles de iPhone 13 y Pixel 7 en Chromium. Verificó giro, desplazamiento, apertura, cierre por toque exterior, tamaño de campos y cierre de sesión. Quedan pendientes Safari, iOS y Android físicos y el gesto de pellizco.
 
-## Antes de considerar una publicación
+## Comprobaciones en cada publicación
 
-La versión continúa utilizando un documento JSON compartido dentro del servidor. El aviso de cambio es pequeño, pero procesar una transacción todavía requiere leer y guardar el documento. No se midieron la red real, el volumen de operaciones, los límites de las funciones ni la configuración real de Realtime. Mide cuánto tarda una autorización entre equipos con datos ficticios de volumen similar a la tienda. Si el documento crece demasiado, conviene separar ventas, movimientos y caja en tablas.
+La versión utiliza un documento JSON compartido dentro del servidor. El aviso de cambio es pequeño, pero procesar una transacción todavía requiere leer y guardar el documento. No se midieron la red real, el volumen de operaciones, los límites de las funciones ni la configuración real de Realtime. Mide cuánto tarda una autorización entre equipos con datos ficticios de volumen similar a la tienda. Si el documento crece demasiado, conviene separar ventas, movimientos y caja en tablas.
 
 El respaldo manual y el automático se generan desde una cuenta con permiso de respaldos. Los respaldos nuevos excluyen PIN y tokens. La clave fija y las autorizaciones anteriores no se migran. Verifica un ciclo de respaldo y restauración en la prueba. Revisa reglas de devolución después del corte y la asignación real de usuarios antes de cambiar de versión.
 

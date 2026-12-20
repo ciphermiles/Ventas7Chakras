@@ -2,7 +2,9 @@ import {execute, PosError} from "./core.mjs";
 
 // El cliente interno solo se construye aquí, nunca en el navegador.
 const base = Deno.env.get("SUPABASE_URL")!;
-const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const modern = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") || "{}").default;
+const service = modern || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const clientKey = JSON.parse(Deno.env.get("SUPABASE_PUBLISHABLE_KEYS") || "{}").default || Deno.env.get("SUPABASE_ANON_KEY") || service;
 const headers = {
   "Access-Control-Allow-Origin":"*",
   "Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type",
@@ -12,14 +14,18 @@ const headers = {
 async function database(path:string, args?:unknown) {
   const res = await fetch(base + "/rest/v1/" + path, {
     method:args ? "POST" : "GET",
-    headers:{apikey:service,Authorization:"Bearer "+service,"Content-Type":"application/json"},
+    headers:{apikey:service,...(modern?{}:{Authorization:"Bearer "+service}),"Content-Type":"application/json"},
     body:args ? JSON.stringify(args) : undefined
   });
   if (!res.ok) throw new Error("Error interno al acceder a la tienda");
   return await res.json();
 }
 const db = {
-  read:()=>database("rpc/pos_v20_read",{}),
+  async read() {
+    const result=await database("rpc/pos_v20_read",{});
+    if (!result?.doc) throw new PosError("La tienda está en mantenimiento. Vuelve a intentarlo en unos minutos.");
+    return result;
+  },
   commit:(expected:number,doc:unknown,control:unknown,changes:unknown)=>
     database("rpc/pos_v20_commit",{expected,doc,control,changes}),
   async backups(id:string|null) {
@@ -39,12 +45,27 @@ Deno.serve(async request=>{
   if(!token?.startsWith("Bearer ")) return send({error:"Sesión no válida."},401);
   try {
     // Auth verifica la sesión. No se acepta un rol o un id elegido en el navegador.
-    const auth=await fetch(base+"/auth/v1/user",{headers:{apikey:service,Authorization:token}});
+    const auth=await fetch(base+"/auth/v1/user",{headers:{apikey:clientKey,Authorization:token}});
     if (!auth.ok) return send({error:"Sesión no válida."},401);
     const identity=await auth.json();
     if(!identity.id || !identity.email_confirmed_at) return send({error:"Cuenta sin acceso."},403);
     const cmd=await request.json();
-    const result=await execute(db,identity,cmd);
+    // Auth ya verificó la firma y la identidad. También se rechazan sesiones
+    // anteriores a un cierre administrativo aunque su token aún no haya vencido.
+    const checkedDb={...db,async read(){
+      const row=await db.read();
+      const cutoff=row.control?.reauthAfter?.[identity.id];
+      if(cutoff) {
+        let issued=0;
+        try {
+          const payload=token!.split(".")[1].replace(/-/g,"+").replace(/_/g,"/");
+          issued=JSON.parse(atob(payload)).iat;
+        } catch { throw new PosError("Cuenta sin acceso."); }
+        if(!Number.isFinite(issued) || issued<=cutoff) throw new PosError("Cuenta sin acceso.");
+      }
+      return row;
+    }};
+    const result=await execute(checkedDb,identity,cmd);
     return send(result);
   } catch(e) {
     if(e instanceof PosError) return send({error:e.message},e.message==="Cuenta sin acceso."?403:200);

@@ -23,7 +23,7 @@ if (process.env.PGLITE) {
   pg=new PGlite();
   const sql=await readFile(new URL("../supabase/01-pruebas.sql",import.meta.url),"utf8");
   await pg.exec(`
-    create role anon; create role authenticated; create role service_role;
+    create role anon; create role authenticated; create role service_role bypassrls;
     create schema auth;
     create function auth.jwt() returns jsonb language sql stable as $$ select '{}'::jsonb $$;
     create function auth.uid() returns uuid language sql stable as $$ select null::uuid $$;
@@ -36,6 +36,11 @@ if (process.env.PGLITE) {
   await pg.exec("grant all on pos_state,pos_backups to authenticated,anon");
   await pg.query("insert into pos_state(business_id,state) values ('tienda-principal',$1)",[store.doc]);
   await pg.exec(sql);await pg.exec(sql);
+  assert.equal((await pg.query("select pos_v20_read() v")).rows[0].v,null);
+  assert.equal((await pg.query("select has_table_privilege('authenticated','pos_state','update') v")).rows[0].v,true);
+  const activate=await readFile(new URL("../supabase/02-activar.sql",import.meta.url),"utf8");
+  await pg.exec(activate);await pg.exec(activate);
+  await pg.exec("set role anon");
   const row=async(sql,args=[])=> (await pg.query(sql,args)).rows[0].v;
   assert.equal(await row("select has_table_privilege('authenticated','pos_state','select') v"),false);
   assert.equal(await row("select has_function_privilege('authenticated','pos_v20_read()','execute') v"),false);
@@ -43,6 +48,7 @@ if (process.env.PGLITE) {
   assert.equal(await row("select count(*)::int v from pg_publication_tables where tablename='pos_v20_clock'"),1);
   assert.equal(await row("select count(*)::int v from pg_publication_tables where tablename='pos_state'"),0);
   assert.equal(await row("select resolve_pos_login('vendedor') v"),"vendedor@ventas7chakras.local");
+  await pg.exec("reset role; set role service_role");
   db={read:()=>row("select pos_v20_read() v"),commit:(rev,doc,control,changes)=>row("select pos_v20_commit($1,$2,$3,$4) v",[rev,doc,control,changes])};
   console.log("PostgreSQL local · migración repetible, publicación y permisos comprobados");
 }
