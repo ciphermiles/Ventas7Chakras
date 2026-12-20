@@ -1,23 +1,11 @@
 "use strict";
-
-const CACHE_NAME = "7-chakras-pos-v19";
-const APP_SHELL = ["./", "./index.html", "./styles.css", "./app.js?v=19", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png", "./logo-cliente-original.png"];
-
-self.addEventListener("install", event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL)));
-  self.skipWaiting();
-});
-
-self.addEventListener("activate", event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key)))));
-  event.waitUntil(self.clients.claim());
-});
-
-self.addEventListener("fetch", event => {
-  if (event.request.method !== "GET") return;
-  event.respondWith(fetch(event.request).then(response => {
-    const copy = response.clone();
-    caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
-    return response;
-  }).catch(() => caches.match(event.request).then(cached => cached || caches.match("./index.html"))));
+// Solo recursos estáticos propios. Datos, sesión y configuración siempre por red.
+const CACHE_NAME="7-chakras-pos-v20";
+const SHELL=["./","./index.html","./styles.css?v=20","./app.js?v=20","./manifest.webmanifest","./icon-192.png","./icon-512.png","./apple-touch-icon.png","./logo-cliente-original.png"];
+const URLs=new Set(SHELL.map(p=>new URL(p,self.registration.scope).href));
+self.addEventListener("install",e=>e.waitUntil(caches.open(CACHE_NAME).then(c=>c.addAll(SHELL))));
+self.addEventListener("activate",e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith("7-chakras-pos-")&&k!==CACHE_NAME).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
+self.addEventListener("fetch",e=>{
+  if(e.request.method!=="GET" || !URLs.has(e.request.url)) return;
+  e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));
 });

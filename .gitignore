@@ -1,0 +1,5 @@
+/Prueba-7-Chakras.html
+node_modules/
+supabase/.temp/
+.env
+.env.*
