@@ -1,60 +1,21 @@
-# Activacion de Seguridad en Supabase
+# Preparación de Supabase para la versión 20
 
-Esta guia activa el modo seguro del sistema usando Supabase Auth y reglas RLS.
+## Antes de publicar
 
-## 1. Antes de cambiar GitHub
+Los scripts de la raíz que comienzan por `supabase-` corresponden al diseño anterior. Se mantienen como referencia histórica. Evita ejecutarlos después de instalar v20. El cliente anterior deja de guardar cuando se restringe el acceso directo a las tablas.
 
-Genera un respaldo manual desde el sistema actual.
+1. Sigue la [guía de instalación aislada](README.md#instalar-una-tienda-ficticia-en-un-entorno-independiente) para ensayar en un proyecto de pruebas. El archivo `00-tienda-ficticia.sql` es exclusivo para proyectos vacíos.
+2. Comprueba en una copia compatible con los datos de v19 que hay una sola fila para `tienda-principal` en `pos_state`, que existen `pos_backups` y `pos_login_aliases` y que los usuarios activos coinciden con sus cuentas confirmadas de Auth. Verifica que la cuenta Master pueda entrar. Conserva la resolución de alias existente.
+3. Ensaya el despliegue de la función `pos-v20` y los scripts en la copia. `01-pruebas.sql` prepara la revisión, el control interno y las operaciones de servidor. `02-activar.sql` cambia los permisos e inicia la revisión. Antes de esta segunda fase la nueva función permanece en espera. La función comprueba la sesión con Auth y las operaciones autorizadas en el servidor. Las claves privilegiadas se quedan en el entorno de Supabase. La función necesita el acceso de servidor para leer y confirmar cambios.
+4. Comprueba que las notificaciones de la tabla `pos_v20_clock` lleguen a dos equipos. Revisa también reconexión, corte, gasto, devolución parcial, consulta de bitácora y restauración del respaldo en la copia.
+5. No reutilices la clave fija de v19. Elige otra desde **Autorizaciones** tras el cambio y emite tokens nuevos.
 
-## 2. Ejecutar SQL
+## Coordinación del cambio
 
-En Supabase abre SQL Editor y ejecuta completo:
+Antes de la integración real, verifica una copia restaurable de la base, los usuarios, los alias, la configuración y la web. Confirma los saldos y los cortes y cierra las pestañas antiguas. Coordina una pausa de ventas para instalar la función, aplicar el cambio de permisos ya ensayado y publicar los recursos web de la misma versión. Los archivos SQL del repositorio no se ejecutan al integrar el código en GitHub. La activación mantiene las cuentas, los productos, los lotes y el historial en la tabla original. Los datos de control de autorizaciones permanecen en un esquema independiente que solo usa el servidor.
 
-`supabase-cloud-schema.sql`
+Comprueba el inicio de sesión con los distintos perfiles, la recepción de tokens y la revisión de los saldos antes de reabrir. La aplicación instalada puede necesitar cerrarse y volver a abrirse para actualizar su caché. El primer inicio crea una sesión nueva.
 
-Ese archivo hace dos cambios importantes:
+## Si se necesita volver a la versión anterior
 
-- Quita acceso anonimo publico a `pos_state`.
-- Crea `pos_backups` para respaldos automaticos y manuales en nube.
-
-## 3. Crear usuarios en Supabase Auth
-
-En Supabase Authentication crea cuentas con estos correos:
-
-- `master@ventas7chakras.local`
-- `admin@ventas7chakras.local`
-- `supervisor1@ventas7chakras.local`
-- `supervisor2@ventas7chakras.local`
-- `vendedor@ventas7chakras.local`
-
-La contrasena de cada cuenta se define en Supabase Auth. Ya no se debe guardar en el sistema.
-
-## 4. Activar modo seguro
-
-Cuando las cuentas existan, copia el contenido de:
-
-`cloud-config.secure.example.js`
-
-y reemplaza el contenido de:
-
-`cloud-config.js`
-
-Despues coloca la anon public key real en `supabaseAnonKey`.
-
-## 5. Subir a GitHub
-
-Sube estos archivos:
-
-- `app.js`
-- `index.html`
-- `cloud-config.js`
-- `supabase-cloud-schema.sql`
-
-## 6. Verificacion
-
-Abre el sitio de GitHub Pages e inicia sesion con:
-
-- Usuario: `master`
-- Contrasena: la creada en Supabase Auth
-
-Si aparece "Usuario o contrasena incorrectos", la cuenta de Supabase Auth no coincide con el correo esperado o la contrasena esta mal.
+Durante las pruebas, basta con dejar de usar el sitio aislado. Si ya se ha aplicado el cambio de permisos a una base, revertir únicamente los archivos web no restablece el acceso anterior. Detén las operaciones y conserva una copia del estado más reciente. Concilia cualquier movimiento posterior al respaldo y restaura de manera coordinada la aplicación y la configuración de base de datos previamente verificadas. Nunca reemplaces ventas recientes con una copia anterior sin conciliación.

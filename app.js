@@ -1,7 +1,7 @@
 "use strict";
 
-const STORAGE_KEY = "tienda_pos_mac_fes_acatlan_v1";
 const app = document.querySelector("#app");
+const logoURL=document.querySelector("#login-template").content.querySelector(".login-logo").src;
 const money = new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN" });
 
 const VIEW_ACCESS = [
@@ -29,38 +29,335 @@ const DEFAULT_ACCESS = {
     reports: true, authorizations: true, site: false, users: false, backup: false
   },
   vendedor: {
-    dashboard: false, pos: true, inventory: false, expenses: true, sales: true, cash: true,
+    dashboard: true, pos: true, inventory: false, expenses: true, sales: true, cash: true,
     reports: false, authorizations: false, site: false, users: false, backup: false
   }
 };
-const clientId = sessionStorage.getItem("posClientId") || uid("client");
-sessionStorage.setItem("posClientId", clientId);
-const serverMode = location.protocol === "http:" || location.protocol === "https:";
-const cloudConfig = window.PUNTONEXO_CLOUD || {};
-const cloudMode = Boolean(cloudConfig.enabled && cloudConfig.supabaseUrl && cloudConfig.supabaseAnonKey && window.supabase);
-const secureCloudAuth = Boolean(cloudMode && cloudConfig.authMode === "supabase");
-// Esta instalación es exclusiva de 7 Chakras: no crea ni administra otras tiendas.
-const cloudBusinessId = "tienda-principal";
-const authEmailDomain = "ventas7chakras.local";
-let cloudClient = null;
-let cloudChannel = null;
-let accessKey = sessionStorage.getItem("posAccessKey") || "";
-let syncingFromServer = false;
-let autoBackupBusy = false;
-let realtimeSource = null;
 
-let state = loadState();
-let session = JSON.parse(sessionStorage.getItem("posSession") || "null");
-let currentView = "dashboard";
-let activeAccountId = "cuenta-1";
-let lowStockNotified = new Set(JSON.parse(sessionStorage.getItem("lowStockNotified") || "[]"));
+const ACTIONS = {
+  close: ["Corte de caja", "cash"], refund: ["Devolución", "sales"],
+  expense: ["Gasto", "expenses"], append: ["Agregar al folio", "pos"], cancel: ["Cancelación", "sales"]
+};
+const SELLER_VIEWS = ["dashboard", "pos", "sales", "cash", "expenses"];
+function allowed(user, view) {
+  if (!user || user.active === false) return false;
+  if (["master", "owner"].includes(user.role) || user.isMaster) return true;
+  if (!["admin", "supervisor", "vendedor"].includes(user.role)) return false;
+  if (user.role === "vendedor") {
+    if (view === "dashboard") return true;
+    if (!SELLER_VIEWS.includes(view)) return false;
+  }
+  if (["site", "users", "backup"].includes(view) && user.role !== "admin") return false;
+  return (user.access?.[view] ?? DEFAULT_ACCESS[user.role]?.[view]) === true;
+}
+function canReceive(user, operation) {
+  return Object.hasOwn(ACTIONS, operation) && allowed(user, ACTIONS[operation][1]) &&
+    (operation !== "cancel" || user.role !== "vendedor");
+}
+const demo=window.CH7_DEMO;
+const cloudConfig=window.PUNTONEXO_CLOUD || {};
+const cloudMode=!demo && Boolean(cloudConfig.enabled && cloudConfig.supabaseUrl && cloudConfig.supabaseAnonKey && window.supabase);
 
+const authEmailDomain="ventas7chakras.local";
+const cloudBusinessId="tienda-principal";
+const sessionKey=demo?"ch7-demo-session-v20":"ch7-session-v20";
+const client=cloudMode ? window.supabase.createClient(cloudConfig.supabaseUrl,cloudConfig.supabaseAnonKey,{
+  auth:{storage:sessionStorage,storageKey:"ch7-cloud-v20",detectSessionInUrl:false}
+}) : null;
+const getCloudClient=()=>client;
+let session=null, state=seedState(), currentView="dashboard", activeAccountId="cuenta-1";
+let lowStockNotified=new Set();
+let version=-1, businessDay="", offset=0, busy=false, reading=false, deferred=false, generation=0;
+let channel=null, poll=null, countdown=null, lastGood=null, savedSnapshot=null;
+let logFilter={who:"",date:"",q:"",page:0};
+let statusText="", stale=false, editVersion=null;
+const serverNow=()=>Date.now()+offset;
+const ownDay=r=>r.userId===session?.userId && r.date===today();
+function status(label, warning=false) {
+  statusText=label;
+  const el=document.querySelector("#sync");
+  if (el) {
+    el.textContent=label;
+    el.classList.toggle("warn",warning);
+  }
+}
+function connected() {
+  lastGood=new Date().toLocaleTimeString("es-MX",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+  status((demo?"Prueba local":"Al día")+" · "+lastGood);
+}
+async function request(cmd) {
+  if (demo) return demo.run(session?.userId,cmd);
+  if (!client) throw new Error("Falta configurar la nube de pruebas.");
+  const {data,error}=await client.functions.invoke("pos-v20",{body:cmd,signal:timeoutSignal(25000)});
+  if (error) {
+    if ([401,403].includes(error.context?.status)) throw Object.assign(new Error("La sesión ya no está autorizada."),{expired:true});
+    throw new Error("Sin confirmación del servidor. Actualiza y revisa la actividad antes de repetir.");
+  }
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+function accept(result) {
+  if (!result?.state || result.version<version) return false;
+  if (session && session.userId!==result.userId) throw Object.assign(new Error("Sesión modificada."),{expired:true});
+  const changed=result.version!==version || businessDay!==result.day;
+  const priorUser=currentUser();
+  const newUser=result.state.users.find(u=>u.id===result.userId);
+  const permissionsChanged=priorUser && (priorUser.role!==newUser?.role || VIEW_ACCESS.some(v=>allowed(priorUser,v.id)!==allowed(newUser,v.id)));
+  offset=result.now-Date.now();
+  version=result.version;
+  businessDay=result.day;
+  if (!changed && savedSnapshot) {connected();return false;}
+  savedSnapshot=structuredClone(result.state);
+  state=normalizeState(result.state);
+  if (permissionsChanged) {closeModal(); render();}
+  connected();
+  return changed;
+}
+function disconnect() {
+  clearInterval(poll);
+  clearInterval(countdown);
+  if (channel) client.removeChannel(channel);
+  channel=null;
+  demo?.off();
+  generation++;
+}
+function clearSession() {
+  disconnect();
+  sessionStorage.removeItem(sessionKey);
+  session=null;
+  version=-1;
+  state=seedState();
+  logFilter={who:"",date:"",q:"",page:0};
+  savedSnapshot=null;
+  lowStockNotified.clear();
+  activeAccountId="cuenta-1";
+  closeModal();
+  document.body.classList.remove("menu-open");
+  render();
+}
+function refreshScreen() {
+  if (!session) return;
+  if (!canAccess(currentView)) {
+    closeModal();
+    render();
+    return;
+  }
+  paintTokens();
+  if (document.querySelector(".modal, .sidebar[open]")) {
+    stale=true;
+    return;
+  }
+  const id=document.activeElement?.id;
+  const range=document.activeElement?.selectionStart;
+  const y=scrollY;
+  if (currentView==="reports") return drawReports();
+  if (currentView==="sales") return drawSales();
+  if (currentView==="inventory") {
+    drawInventoryTable();
+    const list=document.getElementById("movement-list");
+    if (list) list.innerHTML=movementTable(state.movements.slice(0,30));
+    return;
+  }
+  if (currentView==="pos" && openCash() && document.querySelector("#product-list")) {
+    renderProductButtons();
+    const account=currentAccount();
+    if (!document.activeElement?.matches("[data-cart-qty]")) {
+      document.querySelector("#cart-list").innerHTML=cartHtml(account);
+      document.querySelector(".total-box span:last-child").textContent=money.format(cartTotal(account));
+      bindCartEvents();
+    }
+    return;
+  }
+  if (currentView==="authorizations") {
+    const form=document.querySelector("#issue-form");
+    if (form) {
+      const target=form.elements.target;
+      const previous=target.value, action=form.elements.action.value;
+      target.replaceChildren(new Option("Elige a quién autorizar",""));
+      for (const user of state.users.filter(x=>x.active)) target.add(new Option(user.name+" · "+roleLabel(user.role),user.id));
+      target.value=previous;
+      target.onchange();
+      if ([...form.elements.action.options].some(o=>o.value===action)) form.elements.action.value=action;
+    }
+    return;
+  }
+  if (currentView==="expenses" && document.querySelector("#expense-list")) {
+    document.querySelector("#expense-list").innerHTML=expenseTable(visibleExpenses().slice(0,15));
+    return;
+  }
+  if (currentView==="site" || currentView==="backup" || (currentView==="cash" && !openCash() && document.querySelector("#open-cash-form"))) {
+    stale=true;
+    return;
+  }
+  render();
+  const el=id && document.getElementById(id);
+  if (el) {
+    el.focus({preventScroll:true});
+    if (range!=null && ["search","text"].includes(el.type)) el.setSelectionRange(range,range);
+  }
+  window.scrollTo(0,y);
+}
+function timeoutSignal(ms) {
+  if (typeof AbortSignal.timeout==="function") return AbortSignal.timeout(ms);
+  const controller=new AbortController();
+  setTimeout(()=>controller.abort(),ms);
+  return controller.signal;
+}
+async function refresh(force=false) {
+  if (!session || document.hidden && !force) return;
+  if (busy || reading) {deferred=true;return;}
+  const epoch=generation;
+  reading=true;
+  try {
+    if (client && !force && today()===businessDay) {
+      const {data,error}=await client.from("pos_v20_clock").select("revision").eq("id",1).abortSignal(timeoutSignal(9000)).single();
+      if (!error && data?.revision===version) {if(epoch===generation) connected();return;}
+    }
+    const result=await request({kind:"read"});
+    if (busy || epoch!==generation) {deferred=true;return;}
+    if (accept(result) || force) refreshScreen();
+  } catch (e) {
+    if (epoch!==generation) return;
+    if (e.expired) {clearSession();toast(e.message);return;}
+    status("Sin conexión · Reintentar",true);
+  } finally {
+    reading=false;
+    if (deferred && !busy) {deferred=false;queueMicrotask(()=>refresh(true));}
+  }
+}
+function subscribe() {
+  disconnect();
+  if (demo) demo.on(()=>refresh(true));
+  else channel=client.channel("ch7-v20-"+crypto.randomUUID())
+    .on("postgres_changes",{event:"UPDATE",schema:"public",table:"pos_v20_clock"},event=>{
+      if (Number(event.new.revision)>version) refresh(true);
+    }).subscribe(s=>{
+      if (s==="SUBSCRIBED") refresh(true);
+      if (["CHANNEL_ERROR","TIMED_OUT","CLOSED"].includes(s)) status("Reconectando · Actualizar",true);
+    });
+  poll=setInterval(()=>refresh(),demo?3000:5500);
+  countdown=setInterval(()=>{
+    if (today()!==businessDay && !reading && !busy) {
+      if (currentUser()?.role==="vendedor") {
+        closeModal();
+        state.sales=[];state.expenses=[];state.operationLog=[];
+        state.cashRegisters=state.cashRegisters.filter(c=>c.status==="abierta");
+        render();
+      }
+      refresh(true);
+    }
+    paintTokens();
+  },1000);
+}
+window.addEventListener("online",()=>refresh(true));
+window.addEventListener("offline",()=>status("Sin conexión · Reintentar",true));
+window.addEventListener("pageshow",()=>refresh(true));
+window.addEventListener("focus",()=>refresh());
+document.addEventListener("visibilitychange",()=>{if (!document.hidden) refresh(true);});
+
+async function perform(cmd, message="", after=null) {
+  if (busy || !session) return false;
+  busy=true;
+  const epoch=generation;
+  const id=crypto.randomUUID();
+  status("Guardando…");
+  const form=document.querySelector(".modal-card") || document.querySelector("#view-root");
+  if (form) form.inert=true;
+  try {
+    const result=await request({...cmd,requestId:id});
+    if (generation!==epoch) return false;
+    accept(result);
+    if (after) after(result);
+    if (cmd.kind!=="logout") {
+      closeModal();
+      render();
+      if (message) toast(message);
+    }
+    return true;
+  } catch (e) {
+    if (generation!==epoch) return false;
+    if (e.expired) clearSession();
+    else {
+      if (savedSnapshot) state=normalizeState(structuredClone(savedSnapshot));
+      status("Actualizar",true);
+      deferred=true;
+      if (cmd.kind==="edit" || cmd.kind==="restore") {closeModal();render();}
+    }
+    toast(e.message);
+    return false;
+  } finally {
+    busy=false;
+    if (form) form.inert=false;
+    if (deferred && !reading) {deferred=false;queueMicrotask(()=>refresh(true));}
+  }
+}
+async function saveState(message="") {
+  const event=state.operationLog[0];
+  const table=event.tableName;
+  const row=table==="settings"?state.settings:state[table].find(x=>x.id===event.recordId);
+  if (!row) {toast("El registro cambió. Vuelve a abrirlo.");refresh(true);return;}
+  const movement=state.movements[0];
+  return perform({kind:"edit",version:editVersion??version,event,row,
+    movement:table==="products" && movement && movement.productId===row.id && savedSnapshot.movements?.[0]?.id!==movement.id?movement:null},message);
+}
+async function signIn(userId,restore=null) {
+  session=restore || {userId,startedAt:nowIso(),accounts:[{id:"cuenta-1",name:"Cuenta 1",items:[]}]};
+  if (!userId) session=null;
+  const response=await request({kind:restore?"read":"login",requestId:crypto.randomUUID()});
+  accept(response);
+  session=restore || {userId:response.userId,startedAt:nowIso(),accounts:[{id:"cuenta-1",name:"Cuenta 1",items:[]}]};
+  saveSession();
+  currentView="dashboard";
+  render();
+  subscribe();
+  if (!demo && canAccess("backup") && !state.backups.some(x=>x.date===today() && x.kind==="automatico")) {
+    await perform({kind:"backup",auto:true});
+  }
+}
+async function handleLogin(event) {
+  event.preventDefault();
+  if (busy) return;
+  const form=event.target;
+  form.inert=true;
+  const data=Object.fromEntries(new FormData(form));
+  try {
+    if (!demo) {
+      if (!client) throw new Error("Configura primero la nube de pruebas. La venta sin sincronización está desactivada.");
+      const email=await resolveLoginEmail(data.username);
+      const {error}=await client.auth.signInWithPassword({email,password:data.password});
+      if (error) throw new Error("Usuario o contraseña incorrectos.");
+    }
+    await signIn(demo?data.username:null);
+  } catch(e) {
+    clearSession();
+    toast(e.message);
+    if (client) await client.auth.signOut({scope:"local"});
+  } finally {form.inert=false;}
+}
+async function logout() {
+  if (openCash()) {currentView="cash";render();return toast("Cierra tu caja para poder salir.");}
+  if (await perform({kind:"logout"})) {
+    clearSession();
+    if (client) await client.auth.signOut({scope:"local"});
+  }
+}
+async function boot() {
+  try {
+    const restore=JSON.parse(sessionStorage.getItem(sessionKey)||"null");
+    if (restore && (demo || client)) await signIn(restore.userId,restore);
+    else renderLogin();
+  } catch(e) {
+    if (e.expired) clearSession();
+    else {session=null;renderLogin();}
+    toast(e.message);
+  }
+}
 function uid(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 function today() {
-  return new Date().toLocaleDateString("en-CA", { timeZone: "America/Mexico_City" });
+  return new Date(serverNow()).toLocaleDateString("sv-SE", { timeZone: "America/Mexico_City" });
 }
 
 function nowTime() {
@@ -98,48 +395,6 @@ async function resolveLoginEmail(username = "") {
   if (!error && data) return data;
   return authEmailForUsername(clean);
 }
-
-async function syncLoginAlias(previousUsername, user) {
-  if (!secureCloudAuth) return true;
-  const client = getCloudClient();
-  const { error } = await client.rpc("set_pos_login_alias", {
-    previous_username: previousUsername || user.username,
-    new_username: user.username,
-    login_email: user.authEmail || authEmailForUsername(user.username)
-  });
-  if (error) {
-    toast("No se pudo actualizar el usuario de acceso. Intenta de nuevo.");
-    return false;
-  }
-  return true;
-}
-
-function seedUser(user) {
-  const normalized = { ...user, authEmail: user.authEmail || authEmailForUsername(user.username) };
-  if (secureCloudAuth) delete normalized.password;
-  return normalized;
-}
-
-function stateForStorage(source = state) {
-  return secureCloudAuth ? stateForCloud(source) : source;
-}
-
-function stateForCloud(source = state) {
-  const copy = cloneData(source);
-  copy.users = (copy.users || []).map(user => {
-    const clean = { ...user, authEmail: user.authEmail || authEmailForUsername(user.username) };
-    delete clean.password;
-    return clean;
-  });
-  return copy;
-}
-
-function backupStateSnapshot() {
-  const copy = stateForCloud(state);
-  copy.backups = (copy.backups || []).map(({ data, ...metadata }) => metadata);
-  return copy;
-}
-
 function siteSettings() {
   return state.settings || seedState().settings;
 }
@@ -150,14 +405,6 @@ function applyBranding() {
   document.documentElement.style.setProperty("--brand-dark", settings.primaryColor || "#0a4c40");
   document.documentElement.style.setProperty("--accent", settings.accentColor || "#b84d2f");
   document.title = settings.siteName || "Sistema POS";
-}
-
-function loadState() {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (stored) return normalizeState(JSON.parse(stored));
-  const initial = seedState();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(stateForStorage(initial)));
-  return initial;
 }
 
 function normalizeState(data) {
@@ -176,8 +423,7 @@ function normalizeState(data) {
   data.operationLog = data.operationLog || [];
   data.backups = data.backups || [];
   data.authTokens = data.authTokens || [];
-  data.settings.authorizationPin = data.settings.authorizationPin || "4321";
-  data.users = ensureMasterUser(data.users.map(normalizeUser));
+  data.users = data.users.map(normalizeUser);
   data.products = data.products.map(normalizeProduct);
   return data;
 }
@@ -190,15 +436,8 @@ function normalizeUser(user) {
   user.authEmail = user.authEmail || authEmailForUsername(user.username);
   user.access = { ...defaultAccessForRole(user.role), ...(user.access || {}) };
   if (user.role === "master") user.access = { ...DEFAULT_ACCESS.master };
-  if (secureCloudAuth) delete user.password;
+  delete user.password;
   return user;
-}
-
-function ensureMasterUser(users) {
-  if (!users.some(user => user.role === "master" || user.isMaster)) {
-    users.unshift(normalizeUser(seedUser({ id: uid("usr"), name: "Dueno del sistema", username: "master", password: "master123", role: "master", active: true })));
-  }
-  return users;
 }
 
 function normalizeCategory(category) {
@@ -263,182 +502,7 @@ function normalizeSalePresentations(product) {
   return presentations;
 }
 
-function saveState() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(stateForStorage(state)));
-  if (cloudMode && !syncingFromServer) {
-    pushStateToCloud();
-    return;
-  }
-  if (serverMode && !syncingFromServer) {
-    pushStateToServer();
-  }
-}
-
-function getCloudClient() {
-  if (!cloudMode) return null;
-  if (!cloudClient) {
-    cloudClient = window.supabase.createClient(cloudConfig.supabaseUrl, cloudConfig.supabaseAnonKey);
-  }
-  return cloudClient;
-}
-
-async function syncStateFromCloud() {
-  const client = getCloudClient();
-  if (!client) return false;
-  try {
-    const { data, error } = await client
-      .from("pos_state")
-      .select("state")
-      .eq("business_id", cloudBusinessId)
-      .single();
-    if (error && error.code !== "PGRST116") throw error;
-    if (data?.state) {
-      const hadMaster = Array.isArray(data.state.users) && data.state.users.some(user => user.role === "master" || user.isMaster);
-      syncingFromServer = true;
-      state = normalizeState(data.state);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(stateForStorage(state)));
-      syncingFromServer = false;
-      render();
-      if (!hadMaster) await pushStateToCloud();
-      maybeAutoBackup();
-      return true;
-    }
-    await pushStateToCloud();
-    maybeAutoBackup();
-    return true;
-  } catch (error) {
-    console.warn("No se pudo sincronizar con nube:", error.message);
-    toast("No se pudo conectar con la nube, usando datos locales");
-    return false;
-  }
-}
-
-async function pushStateToCloud() {
-  const client = getCloudClient();
-  if (!client) return;
-  try {
-    const { error } = await client
-      .from("pos_state")
-      .upsert({
-        business_id: cloudBusinessId,
-        state: stateForCloud(),
-        updated_by: clientId,
-        updated_at: new Date().toISOString()
-      }, { onConflict: "business_id" });
-    if (error) throw error;
-  } catch (error) {
-    console.warn("No se pudo guardar en nube:", error.message);
-  }
-}
-
-function connectCloudRealtime() {
-  const client = getCloudClient();
-  if (!client || cloudChannel) return;
-  cloudChannel = client
-    .channel(`pos_state_${cloudBusinessId}`)
-    .on("postgres_changes", {
-      event: "*",
-      schema: "public",
-      table: "pos_state",
-      filter: `business_id=eq.${cloudBusinessId}`
-    }, payload => {
-      if (payload.new?.updated_by === clientId) return;
-      if (payload.new?.state) {
-        syncingFromServer = true;
-        state = normalizeState(payload.new.state);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        syncingFromServer = false;
-        render();
-        toast("Datos actualizados desde la nube");
-      }
-    })
-    .subscribe();
-}
-
-async function syncStateFromServer() {
-  if (cloudMode) {
-    await syncStateFromCloud();
-    return;
-  }
-  if (!serverMode) return;
-  try {
-    const response = await fetch("/api/state", { cache: "no-store", headers: accessKey ? { "X-Access-Key": accessKey } : {} });
-    if (response.status === 401) {
-      requestAccessKey();
-      return;
-    }
-    if (!response.ok) throw new Error("No se pudo leer la base compartida");
-    const payload = await response.json();
-    if (payload.exists && payload.state) {
-      syncingFromServer = true;
-      state = payload.state;
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      syncingFromServer = false;
-      render();
-      return;
-    }
-    await pushStateToServer();
-  } catch (error) {
-    console.warn("Modo local activo:", error.message);
-  }
-}
-
-async function pushStateToServer() {
-  try {
-    await fetch("/api/state", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Client-Id": clientId,
-        ...(accessKey ? { "X-Access-Key": accessKey } : {})
-      },
-      body: JSON.stringify(state)
-    });
-  } catch (error) {
-    console.warn("No se pudo guardar en servidor:", error.message);
-  }
-}
-
-function connectRealtime() {
-  if (cloudMode) {
-    connectCloudRealtime();
-    return;
-  }
-  if (!serverMode || realtimeSource) return;
-  realtimeSource = new EventSource(`/api/events${accessKey ? `?accessKey=${encodeURIComponent(accessKey)}` : ""}`);
-  realtimeSource.onmessage = async event => {
-    const payload = JSON.parse(event.data);
-    if (payload.sourceClientId === clientId) return;
-    await syncStateFromServer();
-    toast("Datos actualizados desde otro dispositivo");
-  };
-  realtimeSource.onerror = () => {
-    console.warn("Conexion en tiempo real interrumpida");
-  };
-}
-
-function requestAccessKey() {
-  const key = prompt("Ingresa la clave de acceso compartido del sistema:");
-  if (!key) {
-    toast("Se requiere clave para usar la base compartida");
-    return;
-  }
-  accessKey = key.trim();
-  sessionStorage.setItem("posAccessKey", accessKey);
-  if (realtimeSource) {
-    realtimeSource.close();
-    realtimeSource = null;
-  }
-  syncStateFromServer();
-  connectRealtime();
-}
-
 function seedState() {
-  const master = uid("usr");
-  const admin = uid("usr");
-  const supervisor1 = uid("usr");
-  const supervisor2 = uid("usr");
-  const vendedor = uid("usr");
   const categories = [];
   const products = [];
   return {
@@ -451,18 +515,11 @@ function seedState() {
       welcomeText: "Accede al sistema de ventas, inventario y caja.",
       infoTitle: "Informacion general",
       infoText: "PuntoNexo POS es una aplicacion web desarrollada para optimizar el control interno de tiendas de productos varios mediante administracion de inventario, punto de venta, caja, usuarios, reportes y contenido informativo.",
-      authorizationPin: "4321",
       primaryColor: "#6f3aa8",
       accentColor: "#d36aa1"
     },
     announcements: [],
-    users: [
-      seedUser({ id: master, name: "Dueno del sistema", username: "master", password: "master123", role: "master", active: true, access: { ...DEFAULT_ACCESS.master } }),
-      seedUser({ id: admin, name: "Omar", username: "admin", password: "adminO123", role: "admin", active: true }),
-      seedUser({ id: supervisor1, name: "Sonia", username: "supervisor1", password: "super1123", role: "supervisor", active: true }),
-      seedUser({ id: supervisor2, name: "Toño F", username: "supervisor2", password: "super2123", role: "supervisor", active: true }),
-      seedUser({ id: vendedor, name: "Cajero", username: "vendedor", password: "vend123", role: "vendedor", active: true })
-    ],
+    users: [],
     categories,
     products,
     cashRegisters: [],
@@ -476,11 +533,6 @@ function seedState() {
     authTokens: []
   };
 }
-
-function productSeed(name, code, categoryId, units, cost, price, minStock) {
-  return normalizeProduct({ id: uid("prd"), name, code, categoryId, units, cost, price, minStock, active: true });
-}
-
 function logOperation(type, tableName, recordId, description, userId = session?.userId) {
   state.operationLog.unshift({
     id: uid("log"),
@@ -511,13 +563,7 @@ function roleLabel(role) {
   return ({ master: "Dueno/Master", admin: "Administrador", supervisor: "Supervisor", vendedor: "Vendedor" })[role] || role;
 }
 
-function canAccess(viewId, user = currentUser()) {
-  if (!user?.active) return false;
-  if (isMaster(user)) return true;
-  const access = { ...defaultAccessForRole(user.role), ...(user.access || {}) };
-  return Boolean(access[viewId]);
-}
-
+function canAccess(viewId, user=currentUser()) { return allowed(user, viewId); }
 function canEditUser(targetUser) {
   const actor = currentUser();
   if (!actor || !targetUser) return false;
@@ -641,7 +687,7 @@ function cartLinePricing(account, line) {
 function presentationsToText(presentations = []) {
   return presentations
     .filter(item => item.active !== false)
-    .map(item => `${item.name} | ${item.quantity} | ${item.price}${Number(item.minQty || 1) > 1 ? ` | ${item.minQty}` : ""}`)
+    .map(item => `${escapeHtml(item.name)} | ${item.quantity} | ${item.price}${Number(item.minQty || 1) > 1 ? ` | ${item.minQty}` : ""}`)
     .join("\n");
 }
 
@@ -686,33 +732,6 @@ function findProductByCode(code) {
   return state.products.find(item => item.active && [item.code, ...(item.aliasCodes || [])].some(value => String(value).toLowerCase() === normalized));
 }
 
-function consumeLotsDetailed(product, qty) {
-  let remaining = qty;
-  let totalCost = 0;
-  const costLayers = [];
-  product.lots = product.lots || [];
-  for (const lot of product.lots) {
-    if (remaining <= 0) break;
-    const take = Math.min(lot.qty, remaining);
-    const unitCost = Number(lot.cost || product.cost || 0);
-    lot.qty -= take;
-    remaining -= take;
-    totalCost += take * unitCost;
-    costLayers.push({ qty: take, cost: unitCost });
-  }
-  product.lots = product.lots.filter(lot => lot.qty > 0.000001);
-  if (remaining > 0) {
-    const unitCost = Number(product.cost || 0);
-    totalCost += remaining * unitCost;
-    costLayers.push({ qty: remaining, cost: unitCost });
-  }
-  return { totalCost, costLayers };
-}
-
-function consumeLots(product, qty) {
-  return consumeLotsDetailed(product, qty).totalCost;
-}
-
 function addLot(product, qty, cost, reference) {
   if (qty <= 0) return;
   product.lots = product.lots || [];
@@ -744,38 +763,6 @@ function itemNetSold(item) {
 
 function itemNetProfit(item) {
   return itemNetSold(item) - itemNetCost(item);
-}
-
-function costLayersForRange(item, offset, qty) {
-  const layers = Array.isArray(item.costLayers) && item.costLayers.length
-    ? item.costLayers
-    : [{ qty: itemStockQty(item), cost: itemStockQty(item) > 0 ? itemTotalCost(item) / itemStockQty(item) : 0 }];
-  let skip = Math.max(0, Number(offset || 0));
-  let remaining = Math.max(0, Number(qty || 0));
-  const selected = [];
-  for (const layer of layers) {
-    if (remaining <= 0) break;
-    const available = Math.max(0, Number(layer.qty || 0));
-    if (skip >= available) {
-      skip -= available;
-      continue;
-    }
-    const take = Math.min(available - skip, remaining);
-    selected.push({ qty: take, cost: Number(layer.cost || 0) });
-    remaining -= take;
-    skip = 0;
-  }
-  if (remaining > 0) {
-    const fallbackCost = itemStockQty(item) > 0 ? itemTotalCost(item) / itemStockQty(item) : Number(item.cost || 0);
-    selected.push({ qty: remaining, cost: fallbackCost });
-  }
-  return selected;
-}
-
-function restoreCostLayers(product, item, offset, qty, reference) {
-  const layers = costLayersForRange(item, offset, qty);
-  layers.forEach(layer => addLot(product, layer.qty, layer.cost, reference));
-  return layers.reduce((sum, layer) => sum + layer.qty * layer.cost, 0);
 }
 
 function convertStockInput(product, receiptType, qty, unitsPerContainer) {
@@ -815,134 +802,64 @@ function openCash() {
   return state.cashRegisters.find(cash => cash.userId === session?.userId && cash.status === "abierta");
 }
 
-function activeAuthTokens() {
-  const now = Date.now();
-  state.authTokens = (state.authTokens || []).filter(token => !token.used && token.expiresAt > now);
-  return state.authTokens;
-}
-
-function generateAuthToken() {
-  if (!can("admin", "supervisor")) return null;
-  activeAuthTokens();
-  const code = String(Math.floor(100000 + Math.random() * 900000));
-  const token = {
-    id: uid("tok"),
-    code,
-    createdBy: session.userId,
-    createdAt: nowIso(),
-    expiresAt: Date.now() + 3 * 60 * 1000,
-    used: false
-  };
-  state.authTokens.unshift(token);
-  logOperation("token_autorizacion", "authTokens", token.id, "Genero token temporal de autorizacion");
-  saveState();
-  return token;
-}
-
-function validateAuthorizationCode(code) {
-  const clean = String(code || "").trim();
-  if (!clean) return null;
-  if (clean === String(siteSettings().authorizationPin || "")) {
-    return { id: session.userId, name: "Clave fija de supervisor/admin", method: "pin" };
-  }
-  const token = activeAuthTokens().find(item => item.code === clean);
-  if (!token) return null;
-  token.used = true;
-  const creator = state.users.find(user => user.id === token.createdBy);
-  logOperation("uso_token_autorizacion", "authTokens", token.id, `Uso token generado por ${creator?.name || "supervisor/admin"}`);
-  saveState();
-  return { id: token.createdBy, name: creator?.name || "Supervisor/Admin", method: "token" };
-}
-
-function validateTokenOnly(code) {
-  const clean = String(code || "").trim();
-  if (!clean) return null;
-  const token = activeAuthTokens().find(item => item.code === clean);
-  if (!token) return null;
-  token.used = true;
-  const creator = state.users.find(user => user.id === token.createdBy);
-  logOperation("uso_token_corte", "authTokens", token.id, `Uso token para corte generado por ${creator?.name || "supervisor/admin"}`);
-  saveState();
-  return { id: token.createdBy, name: creator?.name || "Supervisor/Admin", method: "token" };
-}
-
-function navItems() {
-  const items = [
-    { id: "dashboard", label: "Dashboard" },
-    { id: "pos", label: "Punto de venta" },
-    { id: "inventory", label: "Productos" },
-    { id: "expenses", label: "Gastos" },
-    { id: "sales", label: "Ventas" },
-    { id: "cash", label: "Caja" },
-    { id: "reports", label: "Reportes" },
-    { id: "authorizations", label: "Autorizaciones" },
-    { id: "site", label: "Sitio" },
-    { id: "users", label: "Usuarios" },
-    { id: "backup", label: "Respaldos" }
-  ];
-  return items.filter(item => canAccess(item.id));
-}
-
+function navItems() { return VIEW_ACCESS.filter(item=>canAccess(item.id)); }
 function render() {
   if (!session) return renderLogin();
   applyBranding();
-  const items = navItems();
-  if (!items.some(item => item.id === currentView)) currentView = items[0].id;
-  app.innerHTML = `
-    <div class="app-shell">
-      <aside class="sidebar">
-        <div class="brand-block">
-          <div class="brand-row"><img class="brand-logo" src="logo-cliente-original.png" alt="Logo de 7 Chakras"><strong>${escapeHtml(siteSettings().siteName)}</strong></div>
-          <span>${escapeHtml(siteSettings().tagline)}</span>
-        </div>
-        <nav class="nav" id="main-nav">
-          ${items.map(item => `<button class="${currentView === item.id ? "active" : ""}" data-view="${item.id}">${item.label}</button>`).join("")}
-        </nav>
-        <div class="user-box">
-          <strong>${currentUser().name}</strong>
-          <span class="badge">${roleLabel(currentUser().role)}</span>
-          <button class="ghost" id="logout">Cerrar sesion</button>
-        </div>
-      </aside>
-      <main class="content">
-        <div class="mobile-bar"><button class="menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="main-nav">☰ Menú</button>${viewHeader()}</div>
-        <div class="desktop-header">${viewHeader()}</div>
-        <section id="view-root"></section>
-      </main>
-    </div>
-  `;
-  document.querySelectorAll("[data-view]").forEach(button => {
-    button.addEventListener("click", () => {
-      currentView = button.dataset.view;
-      document.querySelector(".sidebar")?.classList.remove("menu-open");
-      render();
-    });
+  const items=navItems();
+  if (!items.length || !currentUser()?.active) return clearSession();
+  if (!items.some(item=>item.id===currentView)) currentView=items[0].id;
+  document.body.classList.remove("menu-open");
+  stale=false;
+  if (!document.querySelector(".modal")) editVersion=null;
+  app.innerHTML=`<div class="app-shell">
+    <dialog id="sidebar" class="sidebar" aria-label="Navegación">
+      <div class="brand-row"><img class="brand-logo" alt=""><strong>${escapeHtml(siteSettings().siteName)}</strong><button class="ghost" id="menu-close" autofocus>Cerrar ×</button></div>
+      <nav class="nav" id="main-nav">${items.map(item=>`<button class="${item.id===currentView?"active":""}" ${item.id===currentView?'aria-current="page"':""} data-view="${item.id}">${item.id==="dashboard" && currentUser().role==="vendedor"?"Mi día":item.label}</button>`).join("")}</nav>
+      <div class="user-box"><div class="identity">${escapeHtml(currentUser().name)} · ${roleLabel(currentUser().role)}</div><button class="ghost" id="logout">Cerrar sesión</button></div>
+    </dialog>
+    <header class="app-bar"><button class="menu-toggle" id="menu-toggle" aria-controls="sidebar" aria-expanded="false">☰ Menú</button>
+      <strong>${escapeHtml(siteSettings().siteName)}</strong><button id="sync" class="badge" title="Actualizar ahora">${escapeHtml(statusText||"Actualizar")}</button>
+    </header>
+    <main class="content">
+      ${viewHeader()}<div data-tokens="mine" hidden></div><section id="view-root"></section>
+    </main></div>`;
+  document.querySelector(".brand-logo").src=logoURL;
+  const drawer=document.querySelector("#sidebar");
+  const toggle=document.querySelector("#menu-toggle");
+  toggle.onclick=()=>{
+    drawer.showModal();
+    toggle.setAttribute("aria-expanded","true");
+    document.body.classList.add("menu-open");
+    drawer.querySelector(".active")?.scrollIntoView({block:"nearest"});
+  };
+  document.querySelector("#menu-close").onclick=()=>drawer.close();
+  drawer.onclick=e=>{
+    const r=drawer.getBoundingClientRect();
+    if (e.target===drawer && (e.clientX<r.left || e.clientX>r.right || e.clientY>r.bottom || e.clientY<r.top)) drawer.close();
+  };
+  drawer.onclose=()=>{
+    if (!drawer.isConnected) return;
+    document.body.classList.remove("menu-open");
+    toggle.setAttribute("aria-expanded","false");
+    if (stale) refreshScreen();
+  };
+  drawer.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>{
+    currentView=b.dataset.view;
+    drawer.close();
+    render();
+    window.scrollTo(0,0);
   });
-  document.querySelector("#menu-toggle")?.addEventListener("click", () => {
-    const sidebar = document.querySelector(".sidebar");
-    const open = sidebar.classList.toggle("menu-open");
-    document.querySelector("#menu-toggle").setAttribute("aria-expanded", String(open));
-  });
-  document.querySelector("#logout").addEventListener("click", logout);
-  const root = document.querySelector("#view-root");
-  ({
-    dashboard: renderDashboard,
-    pos: renderPos,
-    inventory: renderInventory,
-    expenses: renderExpenses,
-    sales: renderSales,
-    cash: renderCash,
-    reports: renderReports,
-    authorizations: renderAuthorizations,
-    site: renderSite,
-    users: renderUsers,
-    backup: renderBackup
-  }[currentView])(root);
+  document.querySelector("#sync").onclick=()=>refresh(true);
+  document.querySelector("#logout").onclick=()=>{drawer.close();logout();};
+  paintTokens();
+  const root=document.querySelector("#view-root");
+  ({dashboard:renderDashboard,pos:renderPos,inventory:renderInventory,expenses:renderExpenses,sales:renderSales,cash:renderCash,reports:renderReports,
+    authorizations:renderAuthorizations,site:renderSite,users:renderUsers,backup:renderBackup}[currentView])(root);
 }
-
 function viewHeader() {
   const labels = {
-    dashboard: "Dashboard administrativo",
+    dashboard: currentUser().role==="vendedor"?"Mi día":"Dashboard",
     pos: "Punto de venta",
     inventory: "Productos",
     expenses: "Gastos",
@@ -954,7 +871,7 @@ function viewHeader() {
     users: "Usuarios",
     backup: "Respaldos"
   };
-  return `<div class="topbar"><div><p class="eyebrow">${escapeHtml(siteSettings().institutionName)}</p><h1>${labels[currentView]}</h1></div>${cashBadge()}</div>`;
+  return `<div class="topbar"><div><p class="eyebrow">${escapeHtml(siteSettings().institutionName)}</p><h1>${labels[currentView]}</h1></div>${canAccess("cash")?cashBadge():""}</div>`;
 }
 
 function cashBadge() {
@@ -971,84 +888,245 @@ function renderLogin() {
   document.querySelector(".login-card .eyebrow").textContent = siteSettings().institutionName;
   document.querySelector(".login-card .muted").textContent = siteSettings().welcomeText;
   document.title = siteSettings().siteName;
+  if (demo) {
+    document.querySelector(".login-card .eyebrow").textContent="7 Chakras · Datos ficticios";
+    document.querySelector(".login-card h1").textContent="Prueba de ventas";
+    document.querySelector(".login-card .muted").textContent="Abre el archivo en dos pestañas. Entra como Administración en una y como Andrea en la otra.";
+    demo.login(document.querySelector("#login-form"));
+  }
   document.querySelector("#login-form").addEventListener("submit", handleLogin);
 }
-
-async function handleLogin(event) {
+function bindSales() {
+  document.querySelectorAll("[data-view-sale]").forEach(b=>b.onclick=()=>saleDetailModal(b.dataset.viewSale));
+  document.querySelectorAll("[data-return-sale]").forEach(b=>b.onclick=()=>returnModal(b.dataset.returnSale));
+  document.querySelectorAll("[data-cancel-sale]").forEach(b=>b.onclick=()=>{
+    const sale=visibleSales().find(x=>x.id===b.dataset.cancelSale);
+    if (!sale || !can("admin","supervisor")) return;
+    authorize("cancel",code=>perform({kind:"cancel",code,saleId:sale.id,expected:sale.updatedAt||sale.createdAt||sale.total},"Venta cancelada"));
+  });
+}
+function visibleSales() {
+  return !canAccess("sales")?[]:can("admin","supervisor")?state.sales:state.sales.filter(ownDay);
+}
+function visibleExpenses() {
+  return !canAccess("expenses")?[]:can("admin","supervisor")?state.expenses:state.expenses.filter(ownDay);
+}
+function activityPanel(personal=false) {
+  return `<section class="panel activity">
+    <div class="split"><h2>${personal?"Mi actividad de hoy":"Actividad de todo el equipo"}</h2><span class="badge" id="log-total"></span></div>
+    <div class="toolbar">
+      ${personal?"":`<label>Usuario<select id="who"><option value="">Todo el equipo</option>${state.users.map(u=>`<option value="${escapeHtml(u.id)}" ${logFilter.who===u.id?"selected":""}>${escapeHtml(u.name)}</option>`).join("")}</select></label>
+      <label>Fecha<input type="date" id="date" value="${escapeHtml(logFilter.date)}"></label>`}
+      <label>Buscar en la actividad<input type="text" id="q" value="${escapeHtml(logFilter.q)}" placeholder="Folio, operación o importe"></label>
+      <button id="clear-log" class="ghost">Limpiar</button>
+    </div><div id="log-list"></div>
+    <div class="split" id="log-pages"><button class="ghost" id="prev">Anterior</button><span id="position"></span><button class="ghost" id="next">Siguiente</button></div>
+  </section>`;
+}
+function bindActivity(personal=false) {
+  const el=id=>document.getElementById(id);
+  function draw() {
+    const rows=state.operationLog.filter(e=>
+      (!personal || ownDay(e)) && (!logFilter.who || e.userId===logFilter.who) &&
+      (!logFilter.date || logFilter.date===e.date) &&
+      `${e.type} ${e.description} ${escapeHtml(userName(e.userId))} ${e.recordId}`.toLowerCase().includes(logFilter.q.trim().toLowerCase()));
+    const pages=Math.max(1,Math.ceil(rows.length/12));
+    const p=logFilter.page=Math.max(0,Math.min(logFilter.page,pages-1));
+    el("log-total").textContent=rows.length+" registros";
+    el("log-list").innerHTML=rows.length?simpleLogTable(rows.slice(p*12,p*12+12)):`<p class="empty">Sin movimientos para estos filtros.</p>`;
+    el("prev").disabled=p===0;
+    el("next").disabled=p+1===pages;
+    el("position").textContent=`Página ${p+1} de ${pages}`;
+    el("log-pages").hidden=pages===1;
+  }
+  for (const key of ["who","date","q"]) if (el(key)) el(key).oninput=e=>{logFilter[key]=e.target.value;logFilter.page=0;draw();};
+  el("prev").onclick=()=>{logFilter.page--;draw();};
+  el("next").onclick=()=>{logFilter.page++;draw();};
+  el("clear-log").onclick=()=>{logFilter={who:"",date:"",q:"",page:0};render();};
+  draw();
+}
+function sellerDashboard(root) {
+  const sales=visibleSales();
+  const current=sales.filter(s=>s.status!=="cancelada");
+  const expenses=visibleExpenses();
+  root.innerHTML=`<div class="grid cols-4">
+    ${canAccess("sales")?metric("Mis ventas de hoy",money.format(current.reduce((n,s)=>n+s.total,0)))+metric("Notas vigentes",current.length):""}
+    ${canAccess("expenses")?metric("Mis gastos de hoy",money.format(expenses.reduce((n,e)=>n+e.amount,0))):""}
+    ${canAccess("cash")?metric("Mi caja",openCash()?"Abierta":"Cerrada"):""}
+    </div>
+    <div class="actions">${["pos","cash","expenses"].filter(x=>canAccess(x)).map(x=>`<button class="${x==="pos"?"primary":"ghost"}" data-go="${x}">${{pos:"Ir a vender",cash:"Mi caja",expenses:"Mis gastos"}[x]}</button>`).join("")}</div>
+    ${canAccess("sales")?`<section class="panel"><div class="split"><h2>Mis ventas de hoy</h2><span class="badge">${today()}</span></div>
+      <label>Buscar por folio o producto<input type="search" id="my-search" placeholder="Escribe para buscar"></label>
+      <div id="my-list"></div></section>`:""}
+    ${activityPanel(true)}`;
+  root.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>{currentView=b.dataset.go;render();window.scrollTo(0,0);});
+  const search=document.querySelector("#my-search");
+  if (search) {
+    search.value=session.saleQuery||"";
+    search.oninput=()=>{
+      session.saleQuery=search.value;
+      const q=search.value.trim().toLowerCase();
+      document.querySelector("#my-list").innerHTML=salesTable(sales.filter(s=>`${s.ticketFolio||""} ${s.items.map(x=>x.name).join(" ")}`.toLowerCase().includes(q)),true);
+      bindSales();
+    };
+    search.oninput();
+  }
+  bindActivity(true);
+}
+function productStockTable(products) {
+  return `<div class="table-wrap"><table><thead><tr><th>Producto</th><th>Tipo</th><th>Quedan</th><th>Avisar en</th></tr></thead><tbody>${products.map(p=>`<tr><td>${escapeHtml(p.name)}</td><td>${escapeHtml(categoryName(p.categoryId))}</td><td>${unitLabel(p)}</td><td>${unitLabel(p,p.minStock)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+function paintTokens() {
+  const now=serverNow();
+  for (const box of document.querySelectorAll("[data-tokens]")) {
+    const issued=box.dataset.tokens==="issued";
+    const tokens=(state.authTokens||[]).filter(t=>t.expiresAt>now && (issued?t.createdBy:t.target)===session?.userId && (!box.dataset.action || t.action===box.dataset.action));
+    box.hidden=!issued && !tokens.length;
+    const html=tokens.map(t=>`<div class="token-line">
+      <div><b>${escapeHtml(ACTIONS[t.action][0])}</b>${issued?" · "+escapeHtml(userName(t.target)):""}</div>
+      <strong>${escapeHtml(t.code)}</strong><span>${Math.ceil((t.expiresAt-now)/1000)} s</span>
+      ${issued?`<button class="ghost" data-revoke="${t.id}">Revocar</button>`:box.dataset.action?`<button class="ghost" data-use="${t.code}">Usar</button>`:""}</div>`).join("") || (issued?'<p class="muted">Sin tokens vigentes.</p>':"");
+    if (box.innerHTML!==html) box.innerHTML=html;
+    box.onclick=e=>{
+      const {revoke,use}=e.target.dataset;
+      if (revoke) perform({kind:"revoke",id:revoke},"Token revocado");
+      if (use) document.querySelector("#auth-code").value=use;
+    };
+  }
+}
+function authorize(action,submit) {
+  if (!canReceive(currentUser(),action)) return toast("Sin permiso para esta operación.");
+  showModal(`<h2>${ACTIONS[action][0]}</h2><div data-tokens="mine" data-action="${action}"></div>
+    <form class="stack" id="auth-form">
+      <label>Token asignado o clave fija<input id="auth-code" type="password" inputmode="numeric" autocomplete="off" required maxlength="12" placeholder="Introduce el código"></label>
+      <p class="hint">El token sirve una vez para esta operación. La clave fija debe introducirla la persona que autoriza.</p>
+      <div class="actions"><button class="primary">Autorizar</button><button type="button" class="ghost" data-close-modal>Cancelar</button></div>
+    </form>`);
+  paintTokens();
+  document.querySelector("#auth-form").onsubmit=e=>{
+    e.preventDefault();
+    const code=e.target.querySelector("input").value.trim();
+    e.target.reset();
+    submit(code);
+  };
+}
+function renderAuthorizations(root) {
+  if (!canAccess("authorizations") || !can("admin","supervisor")) return;
+  const users=state.users.filter(u=>u.active);
+  root.innerHTML=`<div class="grid cols-2"><section class="panel">
+    <h2>Autorizar una operación</h2>
+    <p class="muted">La persona elegida verá el token en su panel durante tres minutos. Otro token para la misma operación sustituye al anterior.</p>
+    <form class="stack" id="issue-form">
+      <label>Usuario<select name="target" required><option value="">Elige a quién autorizar</option>${users.map(u=>`<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)} · ${roleLabel(u.role)}</option>`).join("")}</select></label>
+      <label>Operación<select name="action" required></select></label>
+      <button class="primary" id="generate-token">Generar token</button>
+    </form></section>
+    <section class="panel"><h2>Mis autorizaciones vigentes</h2><div data-tokens="issued"></div></section></div>
+    ${can("admin")?`<details class="panel disclosure"><summary>Configurar clave fija</summary>
+      <form class="stack" id="pin-form"><label>Nueva clave privada<input name="pin" type="password" inputmode="numeric" autocomplete="new-password" minlength="4" maxlength="12" required></label>
+      <p class="hint">Elige de 4 a 12 dígitos. Seis se reservan para los tokens.</p><button class="primary">Guardar clave</button></form></details>`:""}`;
+  const form=root.querySelector("#issue-form");
+  const target=form.elements.target;
+  target.onchange=()=>{
+    const user=users.find(u=>u.id===target.value);
+    form.elements.action.innerHTML=Object.entries(ACTIONS).filter(([k])=>canReceive(user,k)).map(([k,[label]])=>`<option value="${k}">${label}</option>`).join("");
+    form.querySelector("button").disabled=!form.elements.action.value;
+  };
+  target.onchange();
+  form.onsubmit=e=>{e.preventDefault();perform({kind:"issue",...Object.fromEntries(new FormData(form))},"Token enviado al panel del usuario");};
+  root.querySelector("#pin-form")?.addEventListener("submit",e=>{
+    e.preventDefault();
+    const pin=e.target.elements.pin.value;
+    e.target.reset();
+    perform({kind:"pin",pin},"Clave actualizada");
+  });
+  paintTokens();
+}
+function completeSale(paid,paymentMethod,folio,options={}) {
+  const cash=openCash();
+  if (!cash || !canAccess("pos")) return toast("Necesitas una caja abierta.");
+  const account=currentAccount();
+  const total=cartTotal(account);
+  const cmd={kind:options.saleId?"append":"sale",lines:account.items.map(({qty,optionId,productId})=>({qty,optionId,productId})),
+    paid,method:paymentMethod,folio,total,cashId:cash.id,...options};
+  perform(cmd,`Venta registrada · Cambio ${money.format(paid-total)}`,()=>{
+    for (const item of account.items) {
+      const p=state.products.find(p=>p.id===item.productId);
+      if (p) notifyLowStockOnce(p);
+    }
+    account.items=[];
+    saveSession();
+  });
+}
+function returnModal(id) {
+  const sale=visibleSales().find(s=>s.id===id);
+  if (!sale || sale.status==="cancelada") return toast("No se puede devolver esta venta.");
+  const rows=sale.items.map((item,index)=>({item,index,available:item.qty-(item.returnedQty||0)})).filter(r=>r.available>0);
+  if (!rows.length) return toast("No quedan productos por devolver.");
+  const methods=[...new Set(salePayments(sale).map(p=>p.method))].filter(m=>salePaymentAmount(sale,m)>0);
+  showModal(`<h2>Devolución · ${escapeHtml(sale.ticketFolio||sale.id)}</h2>
+    ${sale.cashId && !state.cashRegisters.some(x=>x.id===sale.cashId && x.status==="abierta")?'<p class="badge warn">Este corte ya se cerró. La devolución se registrará en la venta sin modificar el efectivo de otras cajas.</p>':""}
+    <form class="stack" id="return-form">
+      ${rows.map(({item,index,available})=>`<label>${escapeHtml(item.name)} · ${escapeHtml(item.optionName||"Unidad")} · ${available} disponibles
+        <input type="number" name="${index}" min="0" max="${available}" step="0.001" value="0"></label>`).join("")}
+      <label>Forma de reembolso<select name="method">${methods.map(m=>`<option value="${escapeHtml(m)}">${escapeHtml(m)} · ${money.format(salePaymentAmount(sale,m))}</option>`).join("")}</select></label>
+      <div class="actions"><button class="primary">Solicitar autorización</button><button class="ghost" type="button" data-close-modal>Cancelar</button></div>
+    </form>`);
+  document.querySelector("#return-form").onsubmit=e=>{
+    e.preventDefault();
+    const data=new FormData(e.target);
+    const selected=rows.map(({index})=>[index,Number(data.get(String(index)))]).filter(([,qty])=>qty>0);
+    if (!selected.length) return toast("Indica cuánto deseas devolver.");
+    const expected=sale.updatedAt||sale.createdAt||sale.total;
+    authorize("refund",code=>perform({kind:"refund",saleId:id,expected,selected,method:data.get("method"),code},"Devolución registrada"));
+  };
+}
+function handleOpenCash(event) {
   event.preventDefault();
-  const data = Object.fromEntries(new FormData(event.target));
-  if (secureCloudAuth) {
-    await loginWithSupabase(data.username, data.password);
-    return;
-  }
-  const user = state.users.find(item => item.username === data.username && item.password === data.password && item.active);
-  if (!user) return toast("Usuario o contrasena incorrectos");
-  startSessionForUser(user);
+  const amount=Number(new FormData(event.target).get("amount"));
+  perform({kind:"open",amount},"Caja abierta");
 }
-
-async function loginWithSupabase(username, password) {
-  const client = getCloudClient();
-  const email = await resolveLoginEmail(username);
-  if (!client || !email) return toast("Configuracion de nube incompleta");
-  const { data, error } = await client.auth.signInWithPassword({ email, password });
-  if (error) return toast("Usuario o contrasena incorrectos");
-  const loaded = await syncStateFromCloud();
-  if (!loaded) {
-    await client.auth.signOut();
-    return toast("No se pudieron cargar los datos de la nube. Revisa Supabase.");
-  }
-  let user = state.users.find(item =>
-    item.authUserId === data.user.id ||
-    String(item.authEmail || "").toLowerCase() === email ||
-    String(item.username || "").toLowerCase() === String(username || "").toLowerCase()
-  );
-  if (!user) {
-    user = normalizeUser({ id: uid("usr"), authUserId: data.user.id, authEmail: email, username, name: username, role: "vendedor", active: false });
-    state.users.push(user);
-    saveState();
-    await client.auth.signOut();
-    return toast("La cuenta existe en Supabase, pero no tiene permisos en el sistema");
-  }
-  if (!user.active) {
-    await client.auth.signOut();
-    return toast("Usuario inactivo");
-  }
-  if (!user.authUserId) {
-    user.authUserId = data.user.id;
-    user.authEmail = user.authEmail || email;
-    saveState();
-  }
-  connectCloudRealtime();
-  startSessionForUser(user);
-  maybeAutoBackup();
+function registerTotals(cash) {
+  if (cash.totals) return cash.totals;
+  const sales=state.sales.filter(s=>s.cashId===cash.id && s.status!=="cancelada");
+  const sum=method=>sales.reduce((n,s)=>n+salePaymentAmount(s,method),0);
+  return {efectivo:sum("efectivo"),tarjeta:sum("tarjeta"),transferencia:sum("transferencia"),
+    sold:sales.reduce((n,s)=>n+s.total,0),spent:state.expenses.filter(e=>e.cashId===cash.id).reduce((n,e)=>n+e.amount,0)};
 }
-
-function startSessionForUser(user) {
-  session = { userId: user.id, authUserId: user.authUserId || null, startedAt: nowIso(), accounts: [{ id: "cuenta-1", name: "Cuenta 1", items: [] }] };
-  sessionStorage.setItem("posSession", JSON.stringify(session));
-  logOperation("login", "users", user.id, "Inicio de sesion", user.id);
-  saveState();
-  currentView = user.role === "vendedor" ? "pos" : "dashboard";
-  render();
+function closeCash() {
+  const cash=openCash();
+  if (!cash) return toast("No hay caja abierta.");
+  const totals=registerTotals(cash);
+  authorize("close",code=>perform({kind:"close",cashId:cash.id,totals,code},"Caja cerrada"));
 }
-
-function logout() {
-  const cash = openCash();
-  if (cash) {
-    toast(`Hay una caja abierta desde ${cash.dateOpen} ${cash.timeOpen}. Debes cerrarla antes de salir.`);
-    currentView = "cash";
+function makeBackup() {
+  perform({kind:"backup"},"Respaldo guardado",result=>{if (result.backup) downloadBackup(result.backup);});
+}
+async function loadCloudBackups() {
+  try {
+    const {value}=await request({kind:"list"});
+    state.backups=value.map(b=>({id:b.id,kind:b.backup_type,date:b.created_at.slice(0,10),
+      time:new Date(b.created_at).toLocaleTimeString("es-MX"),userId:b.created_by,filename:b.filename}));
     render();
-    return;
-  }
-  logOperation("logout", "users", session.userId, "Cierre de sesion");
-  saveState();
-  if (secureCloudAuth) getCloudClient()?.auth.signOut();
-  session = null;
-  sessionStorage.removeItem("posSession");
-  render();
+  } catch(e) {toast(e.message);}
 }
-
+async function downloadBackupById(id) {
+  try {
+    const {value}=await request({kind:"download",id});
+    downloadBackup({id:value.id,kind:value.backup_type,userId:value.created_by,filename:value.filename,data:value.state});
+  } catch(e) {toast(e.message);}
+}
+async function restoreBackup() {
+  if (!isMaster()) return toast("Solo Master puede restaurar.");
+  const file=document.querySelector("#restore-file").files[0];
+  if (!file || !confirm("Se reemplazará la tienda de prueba con el respaldo. ¿Continuar?")) return;
+  try {
+    const backup=JSON.parse(await file.text());
+    await perform({kind:"restore",data:backup.data||backup,version},"Respaldo restaurado");
+  } catch {toast("Archivo no válido.");}
+}
 function renderDashboard(root) {
+  if (currentUser().role==="vendedor") return sellerDashboard(root);
   const date = today();
   const sales = state.sales.filter(sale => sale.date === date && sale.status !== "cancelada");
   const expenses = state.expenses.filter(expense => expense.date === date);
@@ -1062,11 +1140,12 @@ function renderDashboard(root) {
   const noMovementProducts = productsWithoutMovement(30).slice(0, 6);
   root.innerHTML = `
     <div class="grid cols-4">
-      ${metric("Ventas del dia", money.format(totalSales))}
+      ${metric("Ventas del día", money.format(totalSales))}
       ${metric("Ganancia antes de gastos", money.format(totalSales - totalCost))}
-      ${metric("Gastos del dia", money.format(totalExpenses))}
+      ${metric("Gastos del día", money.format(totalExpenses))}
       ${metric("Ganancia neta", money.format(totalSales - totalCost - totalExpenses))}
     </div>
+    ${activityPanel()}
     <div class="grid cols-2">
       <div class="panel">
         <h2>Resumen de cobros</h2>
@@ -1076,7 +1155,7 @@ function renderDashboard(root) {
         </div>
       </div>
       <div class="panel">
-        <h2>Mas vendido hoy</h2>
+        <h2>Más vendido hoy</h2>
         ${topProducts.length ? topProductsTable(topProducts) : `<p class="empty">Aun no hay ventas hoy.</p>`}
       </div>
     </div>
@@ -1086,7 +1165,7 @@ function renderDashboard(root) {
         <p class="muted">${escapeHtml(siteSettings().infoText)}</p>
       </div>
       <div class="panel">
-        <div class="split"><h2>Novedades y promociones</h2>${can("admin") ? `<button class="tiny" id="edit-site-shortcut">Editar</button>` : ""}</div>
+        <div class="split"><h2>Novedades y promociones</h2>${canAccess("site") ? `<button class="tiny" id="edit-site-shortcut">Editar</button>` : ""}</div>
         ${announcementsHtml()}
       </div>
     </div>
@@ -1095,20 +1174,16 @@ function renderDashboard(root) {
         <div class="split"><h2>Productos por agotarse</h2><span class="badge warn">${lowProducts.length}</span></div>
         ${lowProducts.length ? productStockTable(lowProducts) : `<p class="empty">No hay productos con pocas unidades.</p>`}
       </div>
-      <div class="panel">
-        <h2>Actividad reciente</h2>
-        ${state.operationLog.length ? simpleLogTable(state.operationLog.slice(0, 8)) : `<p class="empty">Sin actividad registrada.</p>`}
-      </div>
-    </div>
-    <div class="grid cols-2">
-      <div class="panel"><h2>Ultimas ventas</h2>${salesTable(state.sales.slice(0, 7), false)}</div>
       <div class="panel"><h2>Cajas abiertas</h2>${cashTable(state.cashRegisters.filter(cash => cash.status === "abierta"))}</div>
     </div>
+    ${canAccess("sales")?`<section class="panel"><h2>Últimas ventas</h2>${salesTable(state.sales.slice(0,7),true)}</section>`:""}
     <div class="panel">
       <h2>Productos sin venta reciente</h2>
       ${noMovementProducts.length ? productStockTable(noMovementProducts) : `<p class="empty">No hay productos activos sin movimiento reciente.</p>`}
     </div>
   `;
+  bindActivity();
+  bindSales();
   document.querySelector("#edit-site-shortcut")?.addEventListener("click", () => {
     currentView = "site";
     render();
@@ -1170,7 +1245,7 @@ function renderPos(root) {
         <div class="toolbar">
           <label>Escaner o codigo <input id="barcode-input" placeholder="Escanea o escribe el codigo y Enter" autocomplete="off"></label>
           <label>Buscar producto <input id="product-search" placeholder="Nombre o codigo"></label>
-          <label>Tipo <select id="category-filter"><option value="">Todos</option>${state.categories.map(c => `<option value="${c.id}">${c.name}</option>`).join("")}</select></label>
+          <label>Tipo <select id="category-filter"><option value="">Todos</option>${state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("")}</select></label>
         </div>
         <div class="product-list" id="product-list"></div>
       </section>
@@ -1199,7 +1274,7 @@ function renderPos(root) {
   document.querySelector("#category-filter").addEventListener("change", renderProductButtons);
   bindCartEvents();
   renderProductButtons();
-  document.querySelector("#barcode-input").focus();
+  if (matchMedia("(pointer:fine)").matches) document.querySelector("#barcode-input").focus({preventScroll:true});
 }
 
 function ensureAccounts() {
@@ -1212,8 +1287,7 @@ function currentAccount() {
 }
 
 function saveSession() {
-  sessionStorage.setItem("posSession", JSON.stringify(session));
-  sessionStorage.setItem("lowStockNotified", JSON.stringify([...lowStockNotified]));
+  sessionStorage.setItem(sessionKey,JSON.stringify(session));
 }
 
 function addAccount() {
@@ -1231,12 +1305,12 @@ function renderProductButtons() {
   const products = state.products
     .filter(product => product.active)
     .filter(product => !categoryId || product.categoryId === categoryId)
-    .filter(product => !search || `${product.name} ${product.code}`.toLowerCase().includes(search));
+    .filter(product => !search || `${escapeHtml(product.name)} ${escapeHtml(product.code)}`.toLowerCase().includes(search));
   document.querySelector("#product-list").innerHTML = products.length
     ? products.map(product => `
       <button class="product-button" data-add-product="${product.id}">
-        <strong>${product.name}</strong>
-        <small>${product.code}</small>
+        <strong>${escapeHtml(product.name)}</strong>
+        <small>${escapeHtml(product.code)}</small>
         <small>${money.format(product.price)} | quedan ${unitLabel(product)}</small>
       </button>`).join("")
     : `<p class="empty">No se encontraron productos.</p>`;
@@ -1305,6 +1379,7 @@ function cartHtml(account) {
   if (!account.items.length) return `<p class="empty">Agrega productos a la cuenta.</p>`;
   return account.items.map(item => {
     const product = state.products.find(p => p.id === item.productId);
+    if (!product?.active) return `<div class="split"><b>Producto no disponible</b><button class="tiny danger" data-remove-cart="${item.productId}|${item.optionId||"base"}">Quitar</button></div>`;
     const option = getSaleOption(product, item.optionId);
     const pricing = cartLinePricing(account, item);
     const step = isWeightProduct(product) ? weightSaleStep(product) : 1;
@@ -1313,7 +1388,7 @@ function cartHtml(account) {
       ? product.units / (item.unitQuantity || 1)
       : Math.floor(product.units / (item.unitQuantity || 1));
     return `<div class="cart-line">
-      <div><strong>${product.name}</strong><br><small class="muted">${item.optionName || "Por pieza"} | sale del inventario: ${unitLabel(product, cartStockNeeded(item))}${pricing.wholesaleApplied ? ` | mayoreo ${escapeHtml(pricing.wholesaleType)} desde ${pricing.wholesaleMin}` : ""}</small></div>
+      <div><strong>${escapeHtml(product.name)}</strong><br><small class="muted">${item.optionName || "Por pieza"} | sale del inventario: ${unitLabel(product, cartStockNeeded(item))}${pricing.wholesaleApplied ? ` | mayoreo ${escapeHtml(pricing.wholesaleType)} desde ${pricing.wholesaleMin}` : ""}</small></div>
       <input data-cart-qty="${product.id}|${item.optionId || "base"}" type="number" min="${minimum}" step="${step}" max="${max}" value="${item.qty}">
       <strong>${money.format(pricing.unitPrice * item.qty)}</strong>
       <button class="tiny danger" data-remove-cart="${product.id}|${item.optionId || "base"}">X</button>
@@ -1358,6 +1433,13 @@ function cartTotal(account) {
 
 function showChargeModal() {
   const account = currentAccount();
+  for (const item of account.items) {
+    const product=state.products.find(p=>p.id===item.productId);
+    const option=product?.active && saleOptions(product).find(o=>o.id===(item.optionId||"base"));
+    if (!option || option.price!==item.unitPrice || option.quantity!==item.unitQuantity) {
+      return toast("El producto cambió. Quítalo de la cuenta y revisa su presentación y precio.");
+    }
+  }
   const total = cartTotal(account);
   showModal(`
     <h2>Cobrar venta</h2>
@@ -1422,7 +1504,7 @@ function showDuplicateFolioModal(existingSale, paid, paymentMethod, folio) {
     <p>La nota <strong>${escapeHtml(folio)}</strong> ya existe en esta caja.</p>
     <div class="panel compact">
       <p>Total actual: <strong>${money.format(existingSale.total)}</strong></p>
-      <p>Vendedor: ${userName(existingSale.userId)} | Hora: ${existingSale.time}</p>
+      <p>Vendedor: ${escapeHtml(userName(existingSale.userId))} | Hora: ${existingSale.time}</p>
     </div>
     <p class="muted">Si el cliente regreso por otro producto, puedes agregar esta venta al mismo folio con autorizacion de supervisor/admin.</p>
     <div class="actions">
@@ -1432,9 +1514,7 @@ function showDuplicateFolioModal(existingSale, paid, paymentMethod, folio) {
     </div>
   `);
   document.querySelector("#append-existing-folio").addEventListener("click", () => {
-    authorizeModal("Autorizar agregado a folio existente", authUser => {
-      completeSale(paid, paymentMethod, folio, { appendToSaleId: existingSale.id, authorizedBy: authUser });
-    });
+    authorize("append",code=>completeSale(paid,paymentMethod,folio,{saleId:existingSale.id,code}));
   });
   document.querySelector("#change-existing-folio").addEventListener("click", showChargeModal);
 }
@@ -1453,103 +1533,13 @@ function paymentLabel(sale) {
   const methods = [...new Set(salePayments(sale).map(payment => payment.method))];
   return methods.length === 1 ? methods[0] : "mixto";
 }
-
-function completeSale(paid, paymentMethod = "efectivo", ticketFolio = "", options = {}) {
-  const cash = openCash();
-  const account = currentAccount();
-  const items = account.items.map(line => {
-    const product = state.products.find(p => p.id === line.productId);
-    const stockQty = cartStockNeeded(line);
-    const pricing = cartLinePricing(account, line);
-    const unitPrice = pricing.unitPrice;
-    const consumption = consumeLotsDetailed(product, stockQty);
-    const totalCost = consumption.totalCost;
-    const subtotal = unitPrice * line.qty;
-    return {
-      productId: product.id,
-      name: product.name,
-      code: product.code,
-      qty: line.qty,
-      stockQty,
-      optionId: line.optionId || "base",
-      optionName: line.optionName || "Unidad",
-      cost: totalCost / Math.max(1, stockQty),
-      costTotal: totalCost,
-      costLayers: consumption.costLayers,
-      price: unitPrice,
-      subtotal,
-      profit: subtotal - totalCost,
-      categoryWholesale: pricing.wholesaleApplied ? {
-        type: pricing.wholesaleType,
-        minQty: pricing.wholesaleMin
-      } : null,
-      returnedQty: 0
-    };
-  });
-  const total = items.reduce((sum, item) => sum + item.subtotal, 0);
-  const payment = { method: paymentMethod, amount: total, paid, change: paid - total, time: nowTime() };
-  let sale = null;
-  if (options.appendToSaleId) {
-    sale = state.sales.find(item => item.id === options.appendToSaleId);
-    if (!sale || sale.cashId !== cash.id || sale.status === "cancelada") return toast("No se puede agregar a ese folio");
-    if (!Array.isArray(sale.payments) || !sale.payments.length) {
-      sale.payments = [{ method: sale.paymentMethod || "efectivo", amount: sale.total || 0, paid: sale.paid ?? sale.total ?? 0, change: sale.change || 0, time: sale.time }];
-    }
-    sale.items.push(...items);
-    sale.total += total;
-    sale.paid = (sale.paid || 0) + paid;
-    sale.change = (sale.change || 0) + payment.change;
-    sale.payments.push(payment);
-    sale.paymentMethod = paymentLabel(sale);
-    sale.updatedAt = nowIso();
-    sale.appendAuthorizations = sale.appendAuthorizations || [];
-    sale.appendAuthorizations.push({ userId: session.userId, authorizedBy: options.authorizedBy?.id, date: today(), time: nowTime(), amount: total });
-  } else {
-    sale = {
-      id: uid("sale"),
-      date: today(),
-      time: nowTime(),
-      createdAt: nowIso(),
-      userId: session.userId,
-      cashId: cash.id,
-      ticketFolio: ticketFolio.trim(),
-      total,
-      paid,
-      change: paid - total,
-      paymentMethod,
-      payments: [payment],
-      status: "completada",
-      items
-    };
-    state.sales.unshift(sale);
-  }
-  items.forEach(item => {
-    const product = state.products.find(p => p.id === item.productId);
-    const before = product.units;
-    product.units -= item.stockQty;
-    addMovement(product, "Salida por venta", before, -item.stockQty, product.units, sale.id);
-    notifyLowStockOnce(product);
-  });
-  if (options.appendToSaleId) {
-    logOperation("venta_agregada_folio", "sales", sale.id, `Venta agregada al folio ${sale.ticketFolio || "sin folio"} por ${money.format(total)} autorizada por ${options.authorizedBy?.name || "supervisor/admin"}`);
-  } else {
-    logOperation("venta", "sales", sale.id, `Venta folio ${sale.ticketFolio || "sin folio"} por ${money.format(total)} pagada con ${paymentMethod}`);
-  }
-  account.items = [];
-  closeModal();
-  saveState();
-  saveSession();
-  toast(options.appendToSaleId ? `Productos agregados al folio ${sale.ticketFolio}` : `Venta registrada. Cambio: ${money.format(payment.change)}`);
-  render();
-}
-
 function notifyLowStockOnce(product) {
   const cash = openCash();
   const key = `${cash?.id}-${product.id}`;
   if (product.units <= product.minStock && !lowStockNotified.has(key)) {
     lowStockNotified.add(key);
     saveSession();
-    toast(`Alerta: ${product.name} tiene pocas unidades`);
+    toast(`${product.name} · ${categoryName(product.categoryId)} · Quedan ${unitLabel(product)}`);
   }
 }
 
@@ -1584,13 +1574,13 @@ function renderInventory(root) {
     ${can("admin", "supervisor") ? `
     <details class="panel disclosure">
       <summary>Historial de entradas y salidas</summary>
-      ${movementTable(state.movements.slice(0, 30))}
+      <div id="movement-list">${movementTable(state.movements.slice(0, 30))}</div>
     </details>` : ""}
   `;
   document.querySelector("#inventory-search").addEventListener("input", drawInventoryTable);
   document.querySelector("#show-inactive-products")?.addEventListener("change", drawInventoryTable);
   document.querySelector("#new-product")?.addEventListener("click", () => productModal());
-  document.querySelector("#new-category")?.addEventListener("click", categoryModal);
+  document.querySelector("#new-category")?.addEventListener("click", () => categoryModal());
   document.querySelector("#category-settings")?.addEventListener("click", categorySettingsModal);
   drawInventoryTable();
 }
@@ -1600,7 +1590,7 @@ function drawInventoryTable() {
   const showInactive = document.querySelector("#show-inactive-products")?.checked || false;
   const products = state.products.filter(product => {
     if (!product.active && !showInactive) return false;
-    const text = `${product.name} ${product.code} ${categoryName(product.categoryId)}`.toLowerCase();
+    const text = `${escapeHtml(product.name)} ${escapeHtml(product.code)} ${escapeHtml(categoryName(product.categoryId))}`.toLowerCase();
     return text.includes(search);
   });
   document.querySelector("#inventory-table").innerHTML = productTable(products);
@@ -1614,9 +1604,9 @@ function productTable(products) {
   return `<div class="table-wrap"><table>
     <thead><tr><th>Producto</th><th>Codigo</th><th>Tipo</th><th>Cantidad disponible</th><th>Lo que costo</th><th>Precio al publico</th><th>Se vende como</th><th>Acciones</th></tr></thead>
     <tbody>${products.map(product => `<tr>
-      <td>${product.name} ${product.active ? "" : `<span class="badge danger">Inactivo</span>`}</td>
-      <td>${product.code}</td>
-      <td>${categoryName(product.categoryId)}</td>
+      <td>${escapeHtml(product.name)} ${product.active ? "" : `<span class="badge danger">Inactivo</span>`}</td>
+      <td>${escapeHtml(product.code)}</td>
+      <td>${escapeHtml(categoryName(product.categoryId))}</td>
       <td><span class="badge ${product.units <= product.minStock ? "warn" : "ok"}">${unitLabel(product)}</span><br><small class="muted">Avisar en: ${unitLabel(product, product.minStock)}</small>${product.location ? `<br><small class="muted">Ubicacion: ${escapeHtml(product.location)}</small>` : ""}</td>
       <td>${money.format(product.cost)}</td>
       <td>${money.format(product.price)}</td>
@@ -1626,10 +1616,6 @@ function productTable(products) {
         ${can("admin", "supervisor") ? `<button class="tiny" data-edit-product="${product.id}">Modificar</button><button class="tiny ${product.active ? "danger" : "warning"}" data-delete-product="${product.id}">${product.active ? "Eliminar" : "Restaurar"}</button>` : ""}
       </div></td>
     </tr>`).join("")}</tbody></table></div>`;
-}
-
-function productStockTable(products) {
-  return `<div class="table-wrap"><table><thead><tr><th>Producto</th><th>Quedan</th><th>Avisar en</th></tr></thead><tbody>${products.map(product => `<tr><td>${product.name}</td><td>${unitLabel(product)}</td><td>${unitLabel(product, product.minStock)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 function productModal(productId) {
@@ -1643,7 +1629,7 @@ function productModal(productId) {
       <div class="grid cols-2">
         <label>Nombre del producto <input name="name" required value="${escapeHtml(product.name || "")}"></label>
         <label>Codigo de barras o interno <input name="code" required value="${escapeHtml(product.code || "")}"></label>
-        <label>Tipo de producto <select name="categoryId">${state.categories.map(c => `<option value="${c.id}" ${product.categoryId === c.id ? "selected" : ""}>${c.name}</option>`).join("")}</select></label>
+        <label>Tipo de producto <select name="categoryId">${state.categories.map(c => `<option value="${c.id}" ${product.categoryId === c.id ? "selected" : ""}>${escapeHtml(c.name)}</option>`).join("")}</select></label>
         <label>Como se maneja este producto
           <select name="productMode" id="product-mode">
             <option value="unidad" ${mode === "unidad" ? "selected" : ""}>Por piezas o unidades</option>
@@ -1753,7 +1739,7 @@ function productModal(productId) {
       });
       recordProductPriceChange(product, beforeCost, beforePrice, "Edicion manual");
       if (before !== product.units) addMovement(product, "Ajuste por edicion", before, product.units - before, product.units, product.id);
-      logOperation("editar_producto", "products", product.id, `Edito ${product.name}`);
+      logOperation("editar_producto", "products", product.id, `Edito ${escapeHtml(product.name)}`);
     } else {
       const created = {
         id: uid("prd"),
@@ -1782,8 +1768,6 @@ function productModal(productId) {
       logOperation("alta_producto", "products", created.id, `Creo ${created.name}`);
     }
     saveState();
-    closeModal();
-    render();
   });
 }
 
@@ -1797,7 +1781,7 @@ function stockModal(productId) {
     : `<option value="base">${product.stockUnit === "paquete" ? "Paquetes" : "Unidades sueltas"}</option><option value="box">Cajas</option><option value="largePackage">Paquetes recibidos</option>`;
   showModal(`
     <h2>Agregar o quitar producto</h2>
-    <p>${product.name}: <strong>${unitLabel(product)}</strong> actuales.</p>
+    <p>${escapeHtml(product.name)}: <strong>${unitLabel(product)}</strong> actuales.</p>
     <form id="stock-form" class="stack">
       <label>Que quieres hacer
         <select name="type"><option value="Entrada manual">Agregar producto</option><option value="Salida manual">Quitar producto</option></select>
@@ -1866,8 +1850,6 @@ function stockModal(productId) {
     addMovement(product, data.type, before, change, product.units, product.id);
     logOperation("stock", "products", product.id, `${data.type} de ${unitLabel(product, qty)} con costo unitario ${money.format(unitCost)}`);
     saveState();
-    closeModal();
-    render();
   });
 }
 
@@ -1931,8 +1913,6 @@ function categoryModal(categoryId = null) {
       logOperation("alta_tipo", "categories", category.id, `Creo tipo ${name}`);
     }
     saveState();
-    closeModal();
-    render();
   });
 }
 
@@ -1941,10 +1921,8 @@ function deleteProduct(productId) {
   const product = state.products.find(item => item.id === productId);
   if (!product.active) {
     product.active = true;
-    logOperation("restaurar_producto", "products", product.id, `Restauro ${product.name}`);
-    saveState();
-    render();
-    toast("Producto restaurado");
+    logOperation("restaurar_producto", "products", product.id, `Restauro ${escapeHtml(product.name)}`);
+    saveState("Producto restaurado");
     return;
   }
   showModal(`
@@ -1958,11 +1936,8 @@ function deleteProduct(productId) {
   `);
   document.querySelector("#confirm-delete-product").addEventListener("click", () => {
     product.active = false;
-    logOperation("eliminar_producto", "products", product.id, `Elimino ${product.name} del catalogo`);
-    saveState();
-    closeModal();
-    render();
-    toast("Producto eliminado del catalogo");
+    logOperation("eliminar_producto", "products", product.id, `Elimino ${escapeHtml(product.name)} del catalogo`);
+    saveState("Producto eliminado del catalogo");
   });
 }
 
@@ -1982,7 +1957,7 @@ function renderExpenses(root) {
       </div>
       <div class="panel">
         <h2>${can("admin", "supervisor") ? "Gastos recientes" : "Mis gastos de caja"}</h2>
-        ${expenseTable(expenses.slice(0, 15))}
+        <div id="expense-list">${expenseTable(expenses.slice(0,15))}</div>
       </div>
     </div>
   `;
@@ -1990,41 +1965,11 @@ function renderExpenses(root) {
     event.preventDefault();
     if (!openCash()) return toast("No hay caja abierta");
     const data = Object.fromEntries(new FormData(event.target));
-    if (currentUser().role === "vendedor") {
-      authorizeModal("Autorizar gasto", authUser => saveExpense(data, authUser));
-      return;
-    }
-    saveExpense(data, null);
+    const submit=code=>perform({kind:"expense",cashId:cash.id,amount:Number(data.amount),description:data.description,code},"Gasto registrado");
+    if (currentUser().role==="vendedor") authorize("expense",submit);
+    else submit();
   });
 }
-
-function visibleExpenses() {
-  if (can("admin", "supervisor")) return state.expenses;
-  const cash = openCash();
-  if (cash) return state.expenses.filter(expense => expense.cashId === cash.id && expense.userId === session.userId);
-  return [];
-}
-
-function saveExpense(data, authUser) {
-    const expense = {
-      id: uid("exp"),
-      description: data.description,
-      amount: Number(data.amount),
-      date: today(),
-      time: nowTime(),
-      userId: session.userId,
-      authorizedBy: authUser?.id || session.userId,
-      cashId: openCash().id,
-      createdAt: nowIso()
-    };
-    state.expenses.unshift(expense);
-    logOperation("gasto", "expenses", expense.id, `Gasto por ${money.format(expense.amount)}${authUser ? ` autorizado por ${authUser.name}` : ""}`);
-    saveState();
-    closeModal();
-    render();
-    toast("Gasto registrado");
-}
-
 function renderSales(root) {
   root.innerHTML = `
     <div class="panel">
@@ -2032,7 +1977,7 @@ function renderSales(root) {
       <details class="disclosure" open>
         <summary>Buscar y filtrar ventas</summary>
         <div class="toolbar">
-          <label>Fecha <input type="date" id="sales-date" value="${today()}"></label>
+          <label>Fecha <input type="date" id="sales-date" ${currentUser().role==="vendedor"?"disabled":""} value="${today()}"></label>
           <label>Busqueda <input id="sales-search" placeholder="Folio, vendedor o producto"></label>
         </div>
       </details>
@@ -2096,20 +2041,8 @@ function historicalSaleModal() {
     const neededByProduct = prepared.reduce((totals, line) => ({ ...totals, [line.productId]: (totals[line.productId] || 0) + line.qty }), {});
     const insufficient = Object.entries(neededByProduct).find(([productId, qty]) => state.products.find(product => product.id === productId).units < qty);
     if (insufficient) return toast("No hay inventario suficiente para registrar esta venta; primero corrige existencias");
-    const items = prepared.map(line => {
-      const product = state.products.find(item => item.id === line.productId);
-      const consumption = consumeLotsDetailed(product, line.qty);
-      return { productId: product.id, name: product.name, code: product.code, qty: line.qty, stockQty: line.qty, optionId: "base", optionName: "Venta histórica", cost: line.cost, costTotal: line.cost * line.qty, costLayers: consumption.costLayers, price: line.price, subtotal: line.price * line.qty, profit: (line.price - line.cost) * line.qty, returnedQty: 0 };
-    });
-    const total = items.reduce((sum, item) => sum + item.subtotal, 0);
-    const sale = { id: uid("sale"), date: data.date, time: data.time, createdAt: nowIso(), recordedAt: nowIso(), userId: session.userId, cashId: null, historical: true, note: data.note.trim(), ticketFolio: data.ticketFolio.trim(), total, paid: total, change: 0, paymentMethod: data.paymentMethod, payments: [{ method: data.paymentMethod, amount: total, paid: total, change: 0, time: data.time }], status: "completada", items };
-    state.sales.unshift(sale);
-    items.forEach(item => { const product = state.products.find(product => product.id === item.productId); const before = product.units; product.units -= item.stockQty; addMovement(product, "Salida por venta histórica", before, -item.stockQty, product.units, sale.id, { date: data.date, time: data.time }); });
-    logOperation("venta_historica", "sales", sale.id, `Registro venta del ${data.date} por ${money.format(total)} con costo histórico`);
-    saveState();
-    closeModal();
-    render();
-    toast("Venta pasada registrada sin afectar caja");
+    const total=prepared.reduce((sum,line)=>sum+line.price*line.qty,0);
+    perform({kind:"history",lines:prepared,total,paid:total,method:data.paymentMethod,folio:data.ticketFolio,date:data.date,time:data.time,note:data.note},"Venta pasada registrada");
   });
 }
 
@@ -2117,149 +2050,46 @@ function drawSales() {
   const date = document.querySelector("#sales-date").value;
   const search = document.querySelector("#sales-search").value.toLowerCase();
   const sales = visibleSales().filter(sale => sale.date === date).filter(sale => {
-    const text = `${sale.id} ${sale.ticketFolio || ""} ${userName(sale.userId)} ${sale.items.map(item => item.name).join(" ")}`.toLowerCase();
+    const text = `${sale.id} ${sale.ticketFolio || ""} ${escapeHtml(userName(sale.userId))} ${sale.items.map(item => item.name).join(" ")}`.toLowerCase();
     return text.includes(search);
   });
   document.querySelector("#sales-table").innerHTML = salesTable(sales, true);
-  document.querySelectorAll("[data-view-sale]").forEach(button => button.addEventListener("click", () => saleDetailModal(button.dataset.viewSale)));
-  document.querySelectorAll("[data-cancel-sale]").forEach(button => button.addEventListener("click", () => authorizeModal("Cancelar venta", authUser => cancelSale(button.dataset.cancelSale, authUser))));
-  document.querySelectorAll("[data-return-sale]").forEach(button => button.addEventListener("click", () => returnModal(button.dataset.returnSale)));
+  bindSales();
 }
-
-function visibleSales() {
-  if (can("admin", "supervisor")) return state.sales;
-  const cash = openCash();
-  if (cash) return state.sales.filter(sale => sale.cashId === cash.id && sale.userId === session.userId);
-  return [];
+function personalSales(rows) {
+  if (!rows.length) return `<p class="empty">Sin ventas para mostrar.</p>`;
+  return `<div class="personal-sales">${rows.map(s=>{
+    const canReturn=s.status!=="cancelada" && s.items.some(i=>i.qty>(i.returnedQty||0));
+    return `<article class="sale-entry"><div class="split">
+      <b>Nota ${escapeHtml(s.ticketFolio || s.id)}</b><strong>${money.format(s.total)}</strong></div>
+      <div class="muted">${escapeHtml(s.time)} · ${escapeHtml(paymentLabel(s))} · ${escapeHtml(s.status)}</div>
+      <div class="actions"><button class="ghost" data-view-sale="${s.id}">Ver detalle</button>
+      ${canReturn?`<button class="primary" data-return-sale="${s.id}">Devolución</button>`:""}</div>
+      </article>`;
+  }).join("")}</div>`;
 }
-
 function salesTable(sales, actions) {
+  if (currentUser().role==="vendedor") return personalSales(sales);
   if (!sales.length) return `<p class="empty">No hay ventas para mostrar.</p>`;
   return `<div class="table-wrap"><table><thead><tr><th>Venta</th><th>Nota</th><th>Fecha</th><th>Hora</th><th>Vendedor</th><th>Total</th><th>Estado</th>${actions ? "<th>Acciones</th>" : ""}</tr></thead>
     <tbody>${sales.map(sale => `<tr>
-      <td>${sale.id.slice(0, 12)}${sale.historical ? `<br><span class="badge warn">Histórica</span>` : ""}</td><td>${escapeHtml(sale.ticketFolio || "-")}</td><td>${sale.date}</td><td>${sale.time}</td><td>${userName(sale.userId)}</td><td>${money.format(sale.total)}<br><small class="muted">${paymentLabel(sale)}</small></td><td><span class="badge ${sale.status === "cancelada" ? "danger" : sale.status === "parcialmente devuelta" ? "warn" : "ok"}">${sale.status}</span></td>
-      ${actions ? `<td><div class="actions"><button class="tiny" data-view-sale="${sale.id}">Ver</button><button class="tiny warning" data-return-sale="${sale.id}" ${sale.status === "cancelada" ? "disabled" : ""}>Devolucion</button>${can("admin", "supervisor") ? `<button class="tiny danger" data-cancel-sale="${sale.id}" ${sale.status === "cancelada" ? "disabled" : ""}>Cancelar</button>` : ""}</div></td>` : ""}
+      <td>${sale.id.slice(0, 12)}${sale.historical ? `<br><span class="badge warn">Histórica</span>` : ""}</td><td>${escapeHtml(sale.ticketFolio || "-")}</td><td>${sale.date}</td><td>${sale.time}</td><td>${escapeHtml(userName(sale.userId))}</td><td>${money.format(sale.total)}<br><small class="muted">${paymentLabel(sale)}</small></td><td><span class="badge ${sale.status === "cancelada" ? "danger" : sale.status === "parcialmente devuelta" ? "warn" : "ok"}">${sale.status}</span></td>
+      ${actions ? `<td><div class="actions"><button class="tiny" data-view-sale="${sale.id}">Ver</button><button class="tiny warning" data-return-sale="${sale.id}" ${sale.status === "cancelada" ? "disabled" : ""}>Devolución</button>${can("admin", "supervisor") ? `<button class="tiny danger" data-cancel-sale="${sale.id}" ${sale.status === "cancelada" ? "disabled" : ""}>Cancelar</button>` : ""}</div></td>` : ""}
     </tr>`).join("")}</tbody></table></div>`;
 }
 
 function saleDetailModal(saleId) {
-  const sale = state.sales.find(item => item.id === saleId);
+  const sale=visibleSales().find(s=>s.id===saleId);
+  if (!sale) return toast("Venta no disponible.");
   const sellerView = currentUser().role === "vendedor";
   showModal(`
     <h2>Detalle de venta</h2>
     <p>Folio: ${sale.id}</p>
-    <p>Nota/ticket: ${escapeHtml(sale.ticketFolio || "-")} | Vendedor: ${userName(sale.userId)} | Fecha: ${sale.date} ${sale.time} | Pago: ${paymentLabel(sale)}</p>
+    <p>Nota/ticket: ${escapeHtml(sale.ticketFolio || "-")} | Vendedor: ${escapeHtml(userName(sale.userId))} | Fecha: ${sale.date} ${sale.time} | Pago: ${paymentLabel(sale)}</p>
     <div class="table-wrap"><table><thead><tr><th>Producto</th><th>Forma de venta</th><th>Cant.</th><th>Salio del inventario</th>${sellerView ? "" : "<th>Lo que costo</th>"}<th>Precio</th><th>Total</th>${sellerView ? "" : "<th>Ganancia</th>"}</tr></thead>
-    <tbody>${sale.items.map(item => `<tr><td>${item.name}</td><td>${item.optionName || "Por pieza"}</td><td>${item.qty - (item.returnedQty || 0)}</td><td>${itemStockQty(item) - (item.returnedStockQty || 0)}</td>${sellerView ? "" : `<td>${money.format(itemNetCost(item))}</td>`}<td>${money.format(item.price)}</td><td>${money.format(itemNetSold(item))}</td>${sellerView ? "" : `<td>${money.format(itemNetProfit(item))}</td>`}</tr>`).join("")}</tbody></table></div>
+    <tbody>${sale.items.map(item => `<tr><td>${escapeHtml(item.name)}</td><td>${item.optionName || "Por pieza"}</td><td>${item.qty - (item.returnedQty || 0)}</td><td>${itemStockQty(item) - (item.returnedStockQty || 0)}</td>${sellerView ? "" : `<td>${money.format(itemNetCost(item))}</td>`}<td>${money.format(item.price)}</td><td>${money.format(itemNetSold(item))}</td>${sellerView ? "" : `<td>${money.format(itemNetProfit(item))}</td>`}</tr>`).join("")}</tbody></table></div>
     <button class="ghost" data-close-modal>Cerrar</button>
   `);
-}
-
-function authorizeModal(title, onSuccess) {
-  const credentialFields = secureCloudAuth ? "" : `
-      <label>Usuario <input name="username" placeholder="Supervisor/admin"></label>
-      <label>Contrasena <input name="password" type="password" placeholder="Contrasena"></label>`;
-  showModal(`
-    <h2>${title}</h2>
-    <p class="muted">${secureCloudAuth ? "Ingresa la clave fija autorizada o un token temporal vigente." : "Ingresa usuario y contrasena de supervisor/admin, la clave fija autorizada o un token temporal vigente."}</p>
-    <form id="auth-form" class="stack">
-      ${credentialFields}
-      <label>Clave fija o token temporal <input name="authCode" inputmode="numeric" placeholder="Clave o token"></label>
-      <div class="actions"><button class="primary">Autorizar</button><button type="button" class="ghost" data-close-modal>Cancelar</button></div>
-    </form>
-  `);
-  document.querySelector("#auth-form").addEventListener("submit", event => {
-    event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.target));
-    const byCode = validateAuthorizationCode(data.authCode);
-    if (byCode) {
-      onSuccess(byCode);
-      return;
-    }
-    if (secureCloudAuth) return toast("Autorizacion invalida: usa token o clave fija vigente");
-    const authUser = state.users.find(user => user.username === data.username && user.password === data.password && user.active && (isMaster(user) || ["admin", "supervisor"].includes(user.role)) && canAccess("authorizations", user));
-    if (!authUser) return toast("Autorizacion invalida");
-    onSuccess(authUser);
-  });
-}
-function cancelSale(saleId, authUser) {
-  if (!can("admin", "supervisor")) return toast("No tienes permiso para cancelar ventas");
-  const sale = state.sales.find(item => item.id === saleId);
-  if (sale.status === "cancelada") return toast("La venta ya esta cancelada");
-  sale.items.forEach(item => {
-    const qtyToRestore = (item.stockQty || item.qty) - (item.returnedStockQty || 0);
-    if (qtyToRestore <= 0) return;
-    const product = state.products.find(p => p.id === item.productId);
-    const before = product.units;
-    product.units += qtyToRestore;
-    restoreCostLayers(product, item, item.returnedStockQty || 0, qtyToRestore, `Cancelacion ${sale.id}`);
-    addMovement(product, "Entrada por cancelacion", before, qtyToRestore, product.units, sale.id);
-  });
-  sale.status = "cancelada";
-  const cancellation = { id: uid("can"), saleId, requestedBy: session.userId, authorizedBy: authUser.id, date: today(), time: nowTime() };
-  state.cancellations.unshift(cancellation);
-  logOperation("cancelacion", "sales", saleId, `Cancelacion autorizada por ${authUser.name}`);
-  saveState();
-  closeModal();
-  render();
-  toast("Venta cancelada");
-}
-
-function returnModal(saleId) {
-  const sale = state.sales.find(item => item.id === saleId);
-  const returnableItems = sale.items.filter(item => item.qty - (item.returnedQty || 0) > 0);
-  if (!returnableItems.length) return toast("La venta ya no tiene productos para devolver");
-  showModal(`
-    <h2>Devolucion parcial</h2>
-    <form id="return-form" class="stack">
-      ${returnableItems.map(item => {
-        const available = item.qty - (item.returnedQty || 0);
-        return `<label>${item.name} disponibles para devolver: ${available}<input name="${item.productId}" type="number" min="0" max="${available}" value="0"></label>`;
-      }).join("")}
-      <button class="primary">Solicitar autorizacion</button>
-      <button type="button" class="ghost" data-close-modal>Cancelar</button>
-    </form>
-  `);
-  document.querySelector("#return-form").addEventListener("submit", event => {
-    event.preventDefault();
-    const quantities = Object.fromEntries(new FormData(event.target));
-    const selected = Object.entries(quantities).filter(([, qty]) => Number(qty) > 0);
-    if (!selected.length) return toast("Selecciona al menos un producto");
-    authorizeModal("Autorizar devolucion parcial", authUser => completeReturn(saleId, selected, authUser));
-  });
-}
-
-function completeReturn(saleId, selected, authUser) {
-  const sale = state.sales.find(item => item.id === saleId);
-  let totalReturned = 0;
-  const detail = selected.map(([productId, qtyValue]) => {
-    const qty = Number(qtyValue);
-    const line = sale.items.find(item => item.productId === productId);
-    const available = line.qty - (line.returnedQty || 0);
-    if (qty > available) throw new Error("Cantidad de devolucion mayor a la disponible");
-    const product = state.products.find(item => item.id === productId);
-    const optionQty = (line.stockQty || line.qty) / Math.max(1, line.qty);
-    const stockReturnQty = qty * optionQty;
-    const previousReturnedStockQty = Number(line.returnedStockQty || 0);
-    const before = product.units;
-    product.units += stockReturnQty;
-    const returnedCost = restoreCostLayers(product, line, previousReturnedStockQty, stockReturnQty, `Devolucion ${sale.id}`);
-    line.returnedQty = (line.returnedQty || 0) + qty;
-    line.returnedStockQty = previousReturnedStockQty + stockReturnQty;
-    line.returnedCostTotal = Number(line.returnedCostTotal || 0) + returnedCost;
-    totalReturned += qty * line.price;
-    addMovement(product, "Entrada por devolucion", before, stockReturnQty, product.units, sale.id);
-    return { productId, qty, price: line.price, subtotal: qty * line.price, cost: returnedCost };
-  });
-  sale.total -= totalReturned;
-  sale.status = "parcialmente devuelta";
-  const returnRecord = { id: uid("ret"), saleId, requestedBy: session.userId, authorizedBy: authUser.id, totalReturned, detail, date: today(), time: nowTime() };
-  state.returns.unshift(returnRecord);
-  logOperation("devolucion", "sales", saleId, `Devolucion autorizada por ${authUser.name}`);
-  saveState();
-  closeModal();
-  render();
-  toast("Devolucion registrada");
 }
 
 function renderCash(root) {
@@ -2272,7 +2102,7 @@ function renderCash(root) {
       </div>
       <div class="panel">
         <h2>Historial de cajas</h2>
-        ${cashTable(state.cashRegisters.filter(c => can("admin", "supervisor") || c.userId === session.userId).slice(0, 12))}
+        ${cashTable(state.cashRegisters.filter(c => can("admin", "supervisor") || c.userId === session.userId && (c.dateOpen===today() || c.dateClose===today() || c.status==="abierta")).slice(0, 12))}
       </div>
     </div>
   `;
@@ -2280,26 +2110,10 @@ function renderCash(root) {
   document.querySelector("#close-cash")?.addEventListener("click", closeCash);
 }
 
-function handleOpenCash(event) {
-  event.preventDefault();
-  const amount = Number(new FormData(event.target).get("amount"));
-  if (openCash()) return toast("Ya tienes una caja abierta");
-  const cash = { id: uid("cash"), userId: session.userId, dateOpen: today(), timeOpen: nowTime(), initialAmount: amount, status: "abierta", closedAt: null, finalAmount: null };
-  state.cashRegisters.unshift(cash);
-  logOperation("apertura_caja", "cashRegisters", cash.id, `Apertura con ${money.format(amount)}`);
-  saveState();
-  render();
-}
-
 function cashSummary(cash) {
   const sales = state.sales.filter(sale => sale.cashId === cash.id && sale.status !== "cancelada");
-  const expenses = state.expenses.filter(expense => expense.cashId === cash.id);
-  const sold = sales.reduce((sum, sale) => sum + sale.total, 0);
-  const cashSold = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "efectivo"), 0);
-  const cardSold = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "tarjeta"), 0);
-  const transferSold = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "transferencia"), 0);
-  const ticketSold = cardSold + transferSold;
-  const spent = expenses.reduce((sum, expense) => sum + expense.amount, 0);
+  const {sold,spent,efectivo:cashSold,tarjeta:cardSold,transferencia:transferSold}=registerTotals(cash);
+  const ticketSold=cardSold+transferSold;
   const expected = cash.initialAmount + cashSold - spent;
   const expectedWithTickets = expected + ticketSold;
   const noteRows = sales.map(sale => `<tr><td>${escapeHtml(sale.ticketFolio || "-")}</td><td>${sale.time}</td><td>${paymentLabel(sale)}</td><td>${money.format(sale.total)}</td></tr>`).join("");
@@ -2319,55 +2133,9 @@ function cashSummary(cash) {
       <h3>Notas registradas en esta caja</h3>
       ${sales.length ? `<div class="table-wrap"><table><thead><tr><th>Nota</th><th>Hora</th><th>Pago</th><th>Total</th></tr></thead><tbody>${noteRows}</tbody></table></div>` : `<p class="empty">No hay notas registradas.</p>`}
     </div>
-    <button class="primary" id="close-cash">Cerrar caja / corte con token</button>
+    <button class="primary" id="close-cash">Cerrar caja / corte</button>
   `;
 }
-
-function closeCash() {
-  const cash = openCash();
-  if (!cash) return toast("No hay caja abierta");
-  authorizeCashCloseModal(authUser => completeCloseCash(cash.id, authUser));
-}
-
-function authorizeCashCloseModal(onSuccess) {
-  showModal(`
-    <h2>Autorizar corte de caja</h2>
-    <p class="muted">Para cerrar caja se requiere un token temporal de un solo uso generado por administrador o supervisor.</p>
-    <form id="cash-close-auth-form" class="stack">
-      <label>Token de cierre <input name="authCode" inputmode="numeric" required placeholder="6 digitos"></label>
-      <div class="actions"><button class="primary">Autorizar corte</button><button type="button" class="ghost" data-close-modal>Cancelar</button></div>
-    </form>
-  `);
-  document.querySelector("#cash-close-auth-form").addEventListener("submit", event => {
-    event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.target));
-    const authUser = validateTokenOnly(data.authCode);
-    if (!authUser) return toast("Token invalido o expirado");
-    onSuccess(authUser);
-  });
-}
-
-function completeCloseCash(cashId, authUser) {
-  const cash = openCash();
-  if (!cash || cash.id !== cashId) return toast("No hay caja abierta");
-  const currentSales = state.sales.filter(sale => sale.cashId === cash.id && sale.status !== "cancelada");
-  const sales = currentSales.reduce((sum, sale) => sum + salePaymentAmount(sale, "efectivo"), 0);
-  const ticketSales = currentSales.reduce((sum, sale) => sum + salePaymentAmount(sale, "tarjeta") + salePaymentAmount(sale, "transferencia"), 0);
-  const expenses = state.expenses.filter(expense => expense.cashId === cash.id).reduce((sum, expense) => sum + expense.amount, 0);
-  cash.status = "cerrada";
-  cash.dateClose = today();
-  cash.timeClose = nowTime();
-  cash.finalAmount = cash.initialAmount + sales - expenses;
-  cash.ticketAmount = ticketSales;
-  cash.expectedWithTickets = cash.finalAmount + ticketSales;
-  cash.closedByAuthorization = authUser.id;
-  logOperation("cierre_caja", "cashRegisters", cash.id, `Cierre por ${money.format(cash.finalAmount)} autorizado por ${authUser.name}`);
-  saveState();
-  closeModal();
-  render();
-  toast("Caja cerrada");
-}
-
 function renderReports(root) {
   root.innerHTML = `
     <div class="panel">
@@ -2388,7 +2156,7 @@ function drawReports() {
   const end = document.querySelector("#report-end").value;
   const sales = state.sales.filter(sale => sale.date >= start && sale.date <= end && sale.status !== "cancelada");
   const expenses = state.expenses.filter(expense => expense.date >= start && expense.date <= end);
-  const rows = sales.flatMap(sale => sale.items.map(item => ({ type: `producto/${sale.paymentMethod || "efectivo"}`, date: sale.date, time: sale.time, name: `${item.name} (${item.optionName || "Unidad"}) - Nota ${sale.ticketFolio || "-"}`, qty: item.qty - (item.returnedQty || 0), cost: itemNetCost(item), sold: itemNetSold(item), profit: itemNetProfit(item) })));
+  const rows = sales.flatMap(sale => sale.items.map(item => ({ type: `producto/${sale.paymentMethod || "efectivo"}`, date: sale.date, time: sale.time, name: `${escapeHtml(item.name)} (${item.optionName || "Unidad"}) - Nota ${sale.ticketFolio || "-"}`, qty: item.qty - (item.returnedQty || 0), cost: itemNetCost(item), sold: itemNetSold(item), profit: itemNetProfit(item) })));
   expenses.forEach(expense => rows.push({ type: "gasto", date: expense.date, time: expense.time, name: expense.description, qty: 1, cost: 0, sold: -expense.amount, profit: -expense.amount }));
   const cashTotal = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "efectivo"), 0);
   const cardTotal = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "tarjeta"), 0);
@@ -2424,10 +2192,10 @@ function drawReports() {
       </div>
       <div class="panel">
         <h2>Ventas por usuario</h2>
-        ${sellerTotals.size ? `<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Ventas</th><th>Total</th></tr></thead><tbody>${[...sellerTotals.values()].map(row => `<tr><td>${userName(row.userId)}</td><td>${row.sales}</td><td>${money.format(row.total)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin ventas por usuario.</p>`}
+        ${sellerTotals.size ? `<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Ventas</th><th>Total</th></tr></thead><tbody>${[...sellerTotals.values()].map(row => `<tr><td>${escapeHtml(userName(row.userId))}</td><td>${row.sales}</td><td>${money.format(row.total)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin ventas por usuario.</p>`}
       </div>
     </div>
-    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Tipo</th><th>Nombre</th><th>Fecha</th><th>Hora</th><th>Cantidad</th><th>Lo que costo</th><th>Venta o gasto</th><th>Ganancia</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.type}</td><td>${row.name}</td><td>${row.date}</td><td>${row.time}</td><td>${row.qty}</td><td>${money.format(row.cost)}</td><td>${money.format(row.sold)}</td><td>${money.format(row.profit)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin movimientos para este periodo.</p>`}
+    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Tipo</th><th>Nombre</th><th>Fecha</th><th>Hora</th><th>Cantidad</th><th>Lo que costo</th><th>Venta o gasto</th><th>Ganancia</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.type}</td><td>${escapeHtml(row.name)}</td><td>${row.date}</td><td>${row.time}</td><td>${row.qty}</td><td>${money.format(row.cost)}</td><td>${money.format(row.sold)}</td><td>${money.format(row.profit)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin movimientos para este periodo.</p>`}
   `;
 }
 
@@ -2441,46 +2209,6 @@ function announcementsHtml() {
       <p class="muted">${escapeHtml(item.text)}</p>
     </div>
   `).join("")}</div>`;
-}
-
-function renderAuthorizations(root) {
-  activeAuthTokens();
-  root.innerHTML = `
-    <div class="grid cols-2">
-      <div class="panel">
-        <h2>Token temporal</h2>
-        <p class="muted">Genera una clave de un solo uso con duracion de 3 minutos para autorizar gastos o devoluciones cuando el supervisor no este junto al cajero.</p>
-        <button class="primary" id="generate-token">Generar token</button>
-        <div id="token-result"></div>
-      </div>
-      <div class="panel">
-        <h2>Clave fija de autorizacion</h2>
-        <form id="pin-form" class="stack">
-          <label>Nueva clave fija <input name="authorizationPin" type="password" minlength="4" required value="${escapeHtml(siteSettings().authorizationPin || "")}"></label>
-          <button class="primary">Guardar clave</button>
-        </form>
-        <p class="hint">La clave fija debe compartirse solo con administrador y supervisores.</p>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>Tokens vigentes</h2>
-      ${activeAuthTokens().length ? `<div class="table-wrap"><table><thead><tr><th>Token</th><th>Generado por</th><th>Expira</th></tr></thead><tbody>${activeAuthTokens().map(token => `<tr><td><strong>${token.code}</strong></td><td>${userName(token.createdBy)}</td><td>${new Date(token.expiresAt).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">No hay tokens vigentes.</p>`}
-    </div>
-  `;
-  document.querySelector("#generate-token").addEventListener("click", () => {
-    const token = generateAuthToken();
-    document.querySelector("#token-result").innerHTML = `<div class="metric"><span>Token valido 3 minutos</span><strong>${token.code}</strong></div>`;
-    renderAuthorizations(root);
-  });
-  document.querySelector("#pin-form").addEventListener("submit", event => {
-    event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.target));
-    state.settings.authorizationPin = data.authorizationPin.trim();
-    logOperation("clave_autorizacion", "settings", "authorizationPin", "Actualizo clave fija de autorizacion");
-    saveState();
-    render();
-    toast("Clave de autorizacion actualizada");
-  });
 }
 
 function renderSite(root) {
@@ -2513,10 +2241,7 @@ function renderSite(root) {
     const data = Object.fromEntries(new FormData(event.target));
     state.settings = { ...siteSettings(), ...data };
     logOperation("personalizacion", "settings", "site", "Actualizo identidad visual y textos del sitio");
-    saveState();
-    applyBranding();
-    render();
-    toast("Sitio actualizado");
+    saveState("Sitio actualizado");
   });
   document.querySelector("#new-announcement").addEventListener("click", () => announcementModal());
   document.querySelectorAll("[data-edit-announcement]").forEach(button => button.addEventListener("click", () => announcementModal(button.dataset.editAnnouncement)));
@@ -2559,8 +2284,6 @@ function announcementModal(id) {
       logOperation("alta_novedad", "announcements", created.id, `Creo ${created.title}`);
     }
     saveState();
-    closeModal();
-    render();
   });
 }
 
@@ -2569,7 +2292,6 @@ function toggleAnnouncement(id) {
   item.active = !item.active;
   logOperation("estado_novedad", "announcements", id, `${item.active ? "Mostro" : "Oculto"} ${item.title}`);
   saveState();
-  render();
 }
 
 function renderUsers(root) {
@@ -2587,14 +2309,14 @@ function renderUsers(root) {
 }
 
 function userTable() {
-  return `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Usuario</th>${secureCloudAuth ? "<th>Correo Auth</th>" : ""}<th>Tipo de usuario</th><th>Accesos</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>${state.users.map(user => {
+  return `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Usuario</th><th>Correo Auth</th><th>Tipo de usuario</th><th>Accesos</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>${state.users.map(user => {
     const accessCount = VIEW_ACCESS.filter(item => canAccess(item.id, user)).length;
     const editable = canEditUser(user);
     const canToggle = editable && user.id !== session.userId && !isMaster(user);
     return `<tr>
       <td>${escapeHtml(user.name)}</td>
       <td>${escapeHtml(user.username)}</td>
-      ${secureCloudAuth ? `<td>${escapeHtml(user.authEmail || authEmailForUsername(user.username))}</td>` : ""}
+      <td>${escapeHtml(user.authEmail || authEmailForUsername(user.username))}</td>
       <td>${roleLabel(user.role)}</td>
       <td>${isMaster(user) ? "Todos" : `${accessCount} de ${VIEW_ACCESS.length}`}</td>
       <td><span class="badge ${user.active ? "ok" : "danger"}">${user.active ? "Activo" : "Inactivo"}</span></td>
@@ -2614,9 +2336,7 @@ function userModal(userId) {
   const actorIsMaster = isMaster();
   const targetIsMaster = isMaster(user);
   const selectedAccess = { ...defaultAccessForRole(user.role), ...(user.access || {}) };
-  const authFields = secureCloudAuth
-    ? `<label>Correo de acceso Supabase <input name="authEmail" type="email" required value="${escapeHtml(user.authEmail || authEmailForUsername(user.username || ""))}"></label>`
-    : `<label>Contrasena <input name="password" required value="${escapeHtml(user.password || "")}"></label>`;
+  const authFields = `<label>Correo de acceso Supabase <input name="authEmail" type="email" required value="${escapeHtml(user.authEmail || authEmailForUsername(user.username || ""))}"></label>`;
   const roleOptions = targetIsMaster
     ? `<option value="master" selected>Dueno/Master</option>`
     : `${actorIsMaster ? `<option value="admin" ${user.role === "admin" ? "selected" : ""}>Administrador</option>` : ""}<option value="supervisor" ${user.role === "supervisor" ? "selected" : ""}>Supervisor</option><option value="vendedor" ${user.role === "vendedor" ? "selected" : ""}>Vendedor</option>`;
@@ -2634,17 +2354,26 @@ function userModal(userId) {
         <div class="grid cols-2" id="user-access-list">
           ${VIEW_ACCESS.map(item => `<label><input type="checkbox" name="access" value="${item.id}" ${selectedAccess[item.id] ? "checked" : ""} ${targetIsMaster ? "disabled" : ""}> ${item.label}</label>`).join("")}
         </div>
-        <p class="hint">${secureCloudAuth ? "El usuario de acceso puede cambiarse sin modificar este correo ni la contrasena de Supabase." : "Autorizaciones permite generar tokens y autorizar operaciones con usuario y contrasena."}</p>
+        <p class="hint">La cuenta de Supabase debe existir. El panel del vendedor solo muestra sus propias operaciones y los apartados que tenga habilitados.</p>
       </div>
       <div class="actions"><button class="primary">Guardar</button><button type="button" class="ghost" data-close-modal>Cancelar</button></div>
     </form>
   `);
   const form = document.querySelector("#user-form");
-  form.role?.addEventListener("change", event => {
+  function syncAvailableViews(role) {
+    form.querySelectorAll("[name='access']").forEach(box=>{
+      const seller=role==="vendedor";
+      box.disabled=targetIsMaster || seller && (!SELLER_VIEWS.includes(box.value) || box.value==="dashboard") || role==="supervisor" && ["backup","site","users"].includes(box.value);
+      if (!targetIsMaster && box.disabled) box.checked=box.value==="dashboard";
+    });
+  }
+  syncAvailableViews(user.role);
+  form.elements.role?.addEventListener("change", event => {
     const defaults = defaultAccessForRole(event.target.value);
     form.querySelectorAll("[name='access']").forEach(input => {
       input.checked = Boolean(defaults[input.value]);
     });
+    syncAvailableViews(event.target.value);
   });
   form.addEventListener("submit", async event => {
     event.preventDefault();
@@ -2658,24 +2387,20 @@ function userModal(userId) {
       ? { ...DEFAULT_ACCESS.master }
       : Object.fromEntries(VIEW_ACCESS.map(item => [item.id, selected.includes(item.id)]));
     if (role !== "admin") access.users = false;
-    const previousUsername = userId ? user.username : "";
-    const aliasData = { username: data.username, authEmail: data.authEmail || authEmailForUsername(data.username) };
-    if (secureCloudAuth && !await syncLoginAlias(previousUsername, aliasData)) return;
+    if (role==="vendedor") for (const k in access) access[k]=k==="dashboard" || (SELLER_VIEWS.includes(k) && access[k]);
     if (userId) {
       const update = { name: data.name, username: data.username, authEmail: data.authEmail || authEmailForUsername(data.username), role, access };
-      if (!secureCloudAuth) update.password = data.password;
+
       Object.assign(user, update);
       logOperation("editar_usuario", "users", user.id, `Edito usuario ${user.name}`);
     } else {
       const createdData = { id: uid("usr"), name: data.name, username: data.username, authEmail: data.authEmail || authEmailForUsername(data.username), role, access, active: true };
-      if (!secureCloudAuth) createdData.password = data.password;
+
       const created = normalizeUser(createdData);
       state.users.push(created);
       logOperation("alta_usuario", "users", created.id, `Creo usuario ${created.name}`);
     }
     saveState();
-    closeModal();
-    render();
   });
 }
 
@@ -2685,7 +2410,6 @@ function toggleUser(userId) {
   user.active = !user.active;
   logOperation("estado_usuario", "users", user.id, `${user.active ? "Activo" : "Desactivo"} usuario ${user.name}`);
   saveState();
-  render();
 }
 
 function renderBackup(root) {
@@ -2710,35 +2434,6 @@ function renderBackup(root) {
   document.querySelectorAll("[data-download-backup]").forEach(button => button.addEventListener("click", () => downloadBackupById(button.dataset.downloadBackup)));
 }
 
-async function makeBackup() {
-  const backup = createBackupRecord("manual");
-  state.backups.unshift(backupMetadata(backup));
-  logOperation("respaldo", "backups", backup.id, "Genero respaldo de informacion");
-  saveState();
-  await saveBackupToCloud(backup);
-  downloadBackup(backup);
-  render();
-}
-
-function createBackupRecord(kind = "manual") {
-  const date = today();
-  const time = nowTime();
-  return {
-    id: uid("bak"),
-    kind,
-    businessId: cloudBusinessId,
-    date,
-    time,
-    userId: session?.userId || "sistema",
-    filename: `respaldo-tienda-${date}-${kind}.json`,
-    data: backupStateSnapshot()
-  };
-}
-
-function backupMetadata(backup) {
-  return { id: backup.id, kind: backup.kind, date: backup.date, time: backup.time, userId: backup.userId, filename: backup.filename };
-}
-
 function downloadBackup(backup) {
   const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
@@ -2749,134 +2444,33 @@ function downloadBackup(backup) {
   URL.revokeObjectURL(url);
 }
 
-async function saveBackupToCloud(backup) {
-  const client = getCloudClient();
-  if (!client) return;
-  try {
-    await client.from("pos_backups").insert({
-      id: backup.id,
-      business_id: cloudBusinessId,
-      backup_type: backup.kind,
-      created_by: backup.userId,
-      filename: backup.filename,
-      state: backup.data
-    });
-  } catch (error) {
-    console.warn("No se pudo guardar respaldo en nube:", error.message);
-  }
-}
-
-async function loadCloudBackups() {
-  const client = getCloudClient();
-  if (!client) return toast("La nube no esta configurada");
-  const { data, error } = await client
-    .from("pos_backups")
-    .select("id, backup_type, created_by, filename, created_at")
-    .eq("business_id", cloudBusinessId)
-    .order("created_at", { ascending: false })
-    .limit(30);
-  if (error) return toast("No se pudo cargar lista de respaldos");
-  state.backups = data.map(item => ({
-    id: item.id,
-    kind: item.backup_type,
-    date: item.created_at.slice(0, 10),
-    time: new Date(item.created_at).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" }),
-    userId: item.created_by,
-    filename: item.filename,
-    cloud: true
-  }));
-  saveState();
-  render();
-  toast("Lista de respaldos actualizada");
-}
-
-async function downloadBackupById(id) {
-  const local = state.backups.find(backup => backup.id === id);
-  const client = getCloudClient();
-  if (!client) return toast("Solo se pueden descargar respaldos historicos desde la nube");
-  const { data, error } = await client
-    .from("pos_backups")
-    .select("id, backup_type, created_by, filename, state, created_at")
-    .eq("id", id)
-    .single();
-  if (error || !data) return toast("No se pudo descargar el respaldo");
-  downloadBackup({
-    id: data.id,
-    kind: data.backup_type,
-    businessId: cloudBusinessId,
-    date: data.created_at.slice(0, 10),
-    time: new Date(data.created_at).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" }),
-    userId: data.created_by,
-    filename: data.filename || local?.filename || `respaldo-${data.id}.json`,
-    data: data.state
-  });
-}
-
-async function maybeAutoBackup() {
-  if (autoBackupBusy || !session || !cloudMode) return;
-  const key = `lastAutoBackup:${cloudBusinessId}`;
-  if (localStorage.getItem(key) === today()) return;
-  autoBackupBusy = true;
-  try {
-    const backup = createBackupRecord("automatico");
-    state.backups.unshift(backupMetadata(backup));
-    state.backups = state.backups.slice(0, 30);
-    logOperation("respaldo_auto", "backups", backup.id, "Genero respaldo automatico diario", backup.userId);
-    localStorage.setItem(key, today());
-    saveState();
-    await saveBackupToCloud(backup);
-  } finally {
-    autoBackupBusy = false;
-  }
-}
-
-function restoreBackup() {
-  if (!isMaster()) return toast("Solo el Master puede restaurar respaldos");
-  const file = document.querySelector("#restore-file").files[0];
-  if (!file) return toast("Selecciona un archivo");
-  if (!confirm("Restaurar un respaldo reemplazara la informacion actual del sistema. Confirma que tienes una copia reciente antes de continuar.")) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    try {
-      const backup = JSON.parse(reader.result);
-      state = backup.data || backup;
-      logOperation("restauracion", "backups", backup.id || "manual", "Restauro respaldo de informacion");
-      saveState();
-      render();
-      toast("Respaldo restaurado");
-    } catch {
-      toast("Archivo invalido");
-    }
-  };
-  reader.readAsText(file);
-}
-
 function backupTable() {
   if (!state.backups.length) return `<p class="empty">Aun no hay respaldos registrados.</p>`;
-  return `<div class="table-wrap"><table><thead><tr><th>Archivo</th><th>Tipo</th><th>Fecha</th><th>Hora</th><th>Usuario</th><th>Acciones</th></tr></thead><tbody>${state.backups.map(backup => `<tr><td>${backup.filename}</td><td>${backup.kind || "manual"}</td><td>${backup.date}</td><td>${backup.time}</td><td>${userName(backup.userId)}</td><td><button class="tiny" data-download-backup="${backup.id}">Descargar</button></td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Archivo</th><th>Tipo</th><th>Fecha</th><th>Hora</th><th>Usuario</th><th>Acciones</th></tr></thead><tbody>${state.backups.map(backup => `<tr><td>${escapeHtml(backup.filename)}</td><td>${backup.kind || "manual"}</td><td>${backup.date}</td><td>${backup.time}</td><td>${escapeHtml(userName(backup.userId))}</td><td><button class="tiny" data-download-backup="${backup.id}">Descargar</button></td></tr>`).join("")}</tbody></table></div>`;
 }
 
 function expenseTable(expenses) {
   if (!expenses.length) return `<p class="empty">No hay gastos registrados.</p>`;
-  return `<div class="table-wrap"><table><thead><tr><th>Descripcion</th><th>Monto</th><th>Fecha</th><th>Usuario</th></tr></thead><tbody>${expenses.map(expense => `<tr><td>${expense.description}</td><td>${money.format(expense.amount)}</td><td>${expense.date} ${expense.time}</td><td>${userName(expense.userId)}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Descripcion</th><th>Monto</th><th>Fecha</th><th>Usuario</th></tr></thead><tbody>${expenses.map(expense => `<tr><td>${escapeHtml(expense.description)}</td><td>${money.format(expense.amount)}</td><td>${expense.date} ${expense.time}</td><td>${escapeHtml(userName(expense.userId))}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 function movementTable(movements) {
   if (!movements.length) return `<p class="empty">Sin movimientos de inventario.</p>`;
-  return `<div class="table-wrap"><table><thead><tr><th>Producto</th><th>Operacion</th><th>Antes</th><th>Cambio</th><th>Despues</th><th>Usuario</th><th>Fecha</th></tr></thead><tbody>${movements.map(mov => `<tr><td>${state.products.find(p => p.id === mov.productId)?.name || "Producto"}</td><td>${mov.type}</td><td>${mov.before}</td><td>${mov.change}</td><td>${mov.after}</td><td>${userName(mov.userId)}</td><td>${mov.date} ${mov.time}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Producto</th><th>Operacion</th><th>Antes</th><th>Cambio</th><th>Despues</th><th>Usuario</th><th>Fecha</th></tr></thead><tbody>${movements.map(mov => `<tr><td>${state.products.find(p => p.id === mov.productId)?.name || "Producto"}</td><td>${escapeHtml(mov.type)}</td><td>${mov.before}</td><td>${mov.change}</td><td>${mov.after}</td><td>${escapeHtml(userName(mov.userId))}</td><td>${mov.date} ${mov.time}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 function simpleLogTable(logs) {
-  return `<div class="table-wrap"><table><thead><tr><th>Operacion</th><th>Usuario</th><th>Fecha</th></tr></thead><tbody>${logs.map(log => `<tr><td>${log.description}</td><td>${userName(log.userId)}</td><td>${log.date} ${log.time}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Operacion</th><th>Usuario</th><th>Fecha</th></tr></thead><tbody>${logs.map(log => `<tr><td>${escapeHtml(log.description)}</td><td>${escapeHtml(userName(log.userId))}</td><td>${log.date} ${log.time}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 function cashTable(cashes) {
   if (!cashes.length) return `<p class="empty">Sin cajas para mostrar.</p>`;
-  return `<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Apertura</th><th>Inicio de caja</th><th>Estado</th><th>Efectivo final</th><th>Tarjeta/transf.</th></tr></thead><tbody>${cashes.map(cash => `<tr><td>${userName(cash.userId)}</td><td>${cash.dateOpen} ${cash.timeOpen}</td><td>${money.format(cash.initialAmount)}</td><td><span class="badge ${cash.status === "abierta" ? "ok" : ""}">${cash.status}</span></td><td>${cash.finalAmount == null ? "-" : money.format(cash.finalAmount)}</td><td>${cash.ticketAmount == null ? "-" : money.format(cash.ticketAmount)}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Apertura</th><th>Inicio de caja</th><th>Estado</th><th>Efectivo final</th><th>Tarjeta/transf.</th></tr></thead><tbody>${cashes.map(cash => `<tr><td>${escapeHtml(userName(cash.userId))}</td><td>${cash.dateOpen} ${cash.timeOpen}</td><td>${money.format(cash.initialAmount)}</td><td><span class="badge ${cash.status === "abierta" ? "ok" : ""}">${cash.status}</span></td><td>${cash.finalAmount == null ? "-" : money.format(cash.finalAmount)}</td><td>${cash.ticketAmount == null ? "-" : money.format(cash.ticketAmount)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 function showModal(html) {
   closeModal();
+  editVersion=version;
   const modal = document.createElement("div");
   modal.className = "modal";
   modal.innerHTML = `<div class="modal-card">${html}</div>`;
@@ -2888,6 +2482,8 @@ function showModal(html) {
 
 function closeModal() {
   document.querySelector(".modal")?.remove();
+  editVersion=null;
+  if (stale && !busy) queueMicrotask(()=>{if (!document.querySelector(".modal") && stale) refreshScreen();});
 }
 
 function toast(message) {
@@ -2896,17 +2492,22 @@ function toast(message) {
   node.className = "toast";
   node.textContent = message;
   document.body.appendChild(node);
-  setTimeout(() => node.remove(), 3200);
+  setTimeout(() => node.remove(), 5200);
 }
-
-render();
-if (!secureCloudAuth) {
-  syncStateFromServer();
-  connectRealtime();
+// Etiquetas de columna para las tablas que se apilan en espacios estrechos.
+function labelTables(node) {
+  const tables=node.matches?.("table")?[node]:node.querySelectorAll?.("table")||[];
+  for (const table of tables) {
+    const labels=Array.from(table.querySelectorAll("thead th"),th=>th.textContent);
+    for (const tr of table.querySelectorAll("tbody tr")) Array.from(tr.cells).forEach((td,i)=>td.dataset.label=labels[i]||"");
+  }
 }
-
+new MutationObserver(changes=>{
+  for(const change of changes) for(const node of change.addedNodes) if(node.nodeType===1) labelTables(node);
+}).observe(document.body,{childList:true,subtree:true});
+boot();
 window.addEventListener("beforeunload", event => {
-  if (session && openCash()) {
+  if (busy || session && openCash()) {
     event.preventDefault();
     event.returnValue = "Debes cerrar caja y realizar corte antes de salir.";
   }

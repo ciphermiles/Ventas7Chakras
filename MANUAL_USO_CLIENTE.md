@@ -14,6 +14,21 @@ Usuarios principales:
 
 Las contrasenas se administran en Supabase Authentication.
 
+## Menú y actividad
+
+Pulsa **Menú** en la parte superior para abrir la navegación. Puedes cerrarla con **Cerrar**, con Escape o tocando fuera del panel. **Cerrar sesión** permanece al pie de la lista. Si tienes una caja abierta hay que cerrarla antes de salir.
+
+En **Mi día** cada vendedor puede consultar sus notas de hoy, buscar por folio o producto y acceder a las operaciones habilitadas. El día sigue la hora de Ciudad de México. Master, administración y supervisión pueden filtrar la bitácora del equipo por fecha, usuario o texto. Los avisos de inventario muestran el tipo de producto.
+
+## Autorizaciones
+
+1. En **Autorizaciones**, Master, administración o supervisión elige a la persona y la operación.
+2. Pulsa **Generar token**. El destinatario lo recibe en su panel y en el diálogo de autorización de la operación elegida.
+3. El código dura tres minutos y se usa una vez. Generar otro para la misma operación y persona sustituye al anterior. El emisor puede revocarlo.
+4. Como alternativa, Master o administración puede configurar una nueva clave fija. La persona que autoriza debe introducirla sin compartirla.
+
+El indicador superior permite actualizar los datos manualmente. Si un cobro queda sin confirmar, comprueba el folio y la actividad antes de repetirlo.
+
 ## Abrir caja
 
 1. Inicia sesion.
@@ -47,24 +62,19 @@ Los gastos se descuentan del corte de caja.
 
 ## Devoluciones y cancelaciones
 
-Las devoluciones parciales y cancelaciones requieren autorizacion.
+1. Entra en **Mi día** o **Ventas** y busca la nota.
+2. Pulsa **Devolución**, elige las cantidades por presentación y revisa la forma de reembolso.
+3. Solicita autorización con el token asignado o la clave fija.
+4. Verifica el nuevo saldo y el movimiento en el panel. Si el corte original ya se cerró, la devolución modifica la venta y conserva el corte cerrado. Revisa con administración de qué caja se entrega el efectivo.
 
-1. Entra a `Ventas`.
-2. Busca la venta.
-3. Elige `Devolucion` o `Cancelar`.
-4. Ingresa token, clave autorizada o credenciales permitidas segun configuracion.
+La cancelación completa está reservada a Master, administración y supervisión con permiso de ventas. Requiere autorización.
 
-## Cerrar caja / corte
+## Cerrar caja y hacer el corte
 
-El cierre de caja requiere token temporal.
-
-1. Pide a un administrador o supervisor generar un token en `Autorizaciones`.
-2. Entra a `Caja`.
-3. Presiona `Cerrar caja / corte con token`.
-4. Ingresa el token.
-5. Confirma.
-
-No se puede cerrar sesion si la caja sigue abierta.
+1. Abre **Caja** y revisa los importes.
+2. Pulsa **Cerrar caja / corte**.
+3. Usa el token asignado para ese corte o pide a la persona que autoriza que introduzca la clave fija.
+4. Confirma y espera el mensaje de cierre antes de salir.
 
 ## Agregar producto
 

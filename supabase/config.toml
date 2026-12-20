@@ -1,0 +1,3 @@
+[functions.pos-v20]
+# La función comprueba el usuario con Auth en cada petición, incluidos los proyectos con firma asimétrica.
+verify_jwt = false
