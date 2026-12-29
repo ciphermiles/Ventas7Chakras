@@ -69,6 +69,13 @@ Deno.serve(async request=>{
     commit:(expected:number,doc:Row,control:Row,changes:Row)=>{
       const complete=cmd.kind==="restore";
       const patch=complete?doc:diff(previous,doc);
+      // Una sola revisión privada, acotada. Nunca se publica el documento en Realtime.
+      // Se persiste en la misma transacción que el folio y la revisión.
+      delete control.lastUpdate;
+      if(!complete&&!patch.users&&!patch.products?.some((p:Row)=>!p.active)) {
+        const update={revision:expected+1,products:patch.products||[],movements:patch.movements||[],operationLog:patch.operationLog||[]};
+        if(JSON.stringify(update).length<=32768)control.lastUpdate=update;
+      }
       return database("rpc/pos_v21_commit",{expected,patch,control,changes,complete});
     },
     async read(){
@@ -79,11 +86,22 @@ Deno.serve(async request=>{
       if(cmd.kind==="edit"&&cmd.event?.tableName==="products")ids=[cmd.event.recordId];
       const venta=["refund","cancel"].includes(cmd.kind)?cmd.saleId:null;
       const read=(base:number|null)=>database("rpc/pos_v21_read",{base,ids,venta:venta??null});
-      let row=await read(slim?cmd.base:null);
+      const syncing=cmd.kind==="read"&&Number.isSafeInteger(cmd.since)&&cmd.since>=0;
+      // La RPC devuelve el documento completo si hubo más de una revisión.
+      if(syncing)ids=[];
+      let row=await read(syncing?cmd.since+1:slim?cmd.base:null);
       if(!row?.doc)throw new PosError("Tienda no disponible.");
       const day=new Date().toLocaleDateString("sv-SE",{timeZone:"America/Mexico_City"});
-      if(row.slim&&(cmd.baseDay!==day||row.control?.processed?.some((k:string)=>k.endsWith(":"+cmd.requestId))))row=await read(null);
-      previous=structuredClone(row.doc);
+      if(row.slim&&syncing) {
+        const last=row.control?.lastUpdate;
+        if(cmd.baseDay!==day||last?.revision!==row.rev)row=await read(null);
+        else {
+          row.doc.products=last.products;
+          row.doc.operationLog=last.operationLog;
+          row.doc.movements=last.movements;
+        }
+      } else if(row.slim&&(cmd.baseDay!==day||row.control?.processed?.some((k:string)=>k.endsWith(":"+cmd.requestId))))row=await read(null);
+      if(cmd.kind!=="read")previous=structuredClone(row.doc);
       const cutoff=row.control?.reauthAfter?.[identity.id];
       if(cutoff) {
         let issued=0;
@@ -96,6 +114,8 @@ Deno.serve(async request=>{
       return row;
     }};
     const result=await execute(checkedDb,identity,cmd);
+    // execute aplica la proyección por rol y día también a lecturas parciales.
+    if(cmd.kind==="read"&&result.delta) result.base=cmd.since;
     return send(result);
   } catch(e) {
     if(e instanceof PosError) return send({error:e.message},e.message==="Cuenta sin acceso."?403:200);
