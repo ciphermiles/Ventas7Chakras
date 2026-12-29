@@ -1,7 +1,7 @@
 "use strict";
 // Solo recursos estáticos propios. Datos, sesión y configuración siempre por red.
-const CACHE_NAME="7-chakras-pos-v21";
-const SHELL=["./","./index.html","./styles.css?v=21","./supabase/functions/pos-v20/finance.js?v=21","./treasury.js?v=21","./app.js?v=21","./manifest.webmanifest","./icon-192.png","./icon-512.png","./apple-touch-icon.png","./logo-cliente-original.png"];
+const CACHE_NAME="7-chakras-pos-v22";
+const SHELL=["./","./index.html","./styles.css?v=21","./supabase/functions/pos-v20/finance.js?v=21","./treasury.js?v=21","./app.js?v=22","./manifest.webmanifest","./icon-192.png","./icon-512.png","./apple-touch-icon.png","./logo-cliente-original.png"];
 const URLs=new Set(SHELL.map(p=>new URL(p,self.registration.scope).href));
 self.addEventListener("install",e=>e.waitUntil(caches.open(CACHE_NAME).then(c=>c.addAll(SHELL))));
 self.addEventListener("activate",e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith("7-chakras-pos-")&&k!==CACHE_NAME).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));

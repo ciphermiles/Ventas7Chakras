@@ -69,7 +69,7 @@ const getCloudClient=()=>client;
 let session=null, state=seedState(), currentView="dashboard", activeAccountId="cuenta-1";
 let lowStockNotified=new Set();
 let version=-1, businessDay="", offset=0, busy=false, reading=false, deferred=false, generation=0;
-let announced=-1;
+let announced=-1,live=false;
 let channel=null, poll=null, countdown=null, lastGood=null, savedSnapshot=null;
 let logFilter={who:"",date:"",q:"",page:0};
 let statusText="", stale=false, editVersion=null;
@@ -125,6 +125,7 @@ function accept(result) {
   return changed;
 }
 function disconnect() {
+  live=false;
   clearInterval(poll);
   clearInterval(countdown);
   if (channel) client.removeChannel(channel);
@@ -136,7 +137,7 @@ function clearSession() {
   disconnect();
   sessionStorage.removeItem(sessionKey);
   session=null;
-  version=-1;announced=-1;
+  version=-1;announced=-1;deferred=false;
   state=seedState();
   logFilter={who:"",date:"",q:"",page:0};
   savedSnapshot=null;
@@ -217,15 +218,20 @@ function timeoutSignal(ms) {
 async function refresh(force=false) {
   if (!session || document.hidden && !force) return;
   if (busy || reading) {if(force)deferred=true;return;}
-  const epoch=generation;
+  const epoch=generation, startedAt=version, observed=announced;
   reading=true;
   try {
-    if (client && !force && today()===businessDay) {
+    if (client && announced<=version && !force && today()===businessDay) {
       const {data,error}=await client.from("pos_v20_clock").select("revision").eq("id",1).abortSignal(timeoutSignal(9000)).single();
-      if (!error && data?.revision===version) {if(epoch===generation) connected();return;}
+      if (epoch!==generation) return;
+      if (!error && data?.revision===version && announced<=version) {if(!busy) connected();return;}
+      if (!error && data?.revision>version) announced=Math.max(announced,data.revision);
     }
-    const result=await request({kind:"read"});
-    if (busy || epoch!==generation) {deferred=true;return;}
+    if (busy || epoch!==generation || version!==startedAt) return;
+    const partial=announced===version+1&&savedSnapshot&&today()===businessDay;
+    const result=await request(partial?{kind:"read",since:version,baseDay:businessDay}:{kind:"read"});
+    if (epoch!==generation) return;
+    if (busy || version!==startedAt) {if(result.version>version)announced=Math.max(announced,result.version);return;}
     if (accept(result) || force) refreshScreen();
   } catch (e) {
     if (epoch!==generation) return;
@@ -233,21 +239,37 @@ async function refresh(force=false) {
     status("Sin conexión · Reintentar",true);
   } finally {
     reading=false;
+    // Si llega otra revisión durante la consulta, no esperar al sondeo de respaldo.
+    // Solo encadenar si hubo progreso o una señal nueva, para evitar ciclos sin red.
+    if(epoch===generation&&announced>version&&(version>startedAt||announced>observed))deferred=true;
     if (deferred && !busy) {deferred=false;queueMicrotask(()=>refresh(true));}
   }
 }
 function subscribe() {
   disconnect();
   if (demo) demo.on(()=>refresh(true));
-  else channel=client.channel("ch7-v20-"+crypto.randomUUID())
+  else {
+    const epoch=generation;
+    channel=client.channel("ch7-v20-"+crypto.randomUUID())
     .on("postgres_changes",{event:"UPDATE",schema:"public",table:"pos_v20_clock"},event=>{
-      announced=Math.max(announced,Number(event.new.revision));
+      if(epoch!==generation||!Number.isSafeInteger(event.new?.revision))return;
+      announced=Math.max(announced,event.new.revision);
       if (announced>version&&!busy&&!reading) refresh(true);
     }).subscribe(s=>{
-      if (s==="SUBSCRIBED") refresh();
+      if(epoch!==generation)return;
+      live=s==="SUBSCRIBED";
+      if (live) refresh();
       if (["CHANNEL_ERROR","TIMED_OUT","CLOSED"].includes(s)) status("Reconectando · Actualizar",true);
     });
-  poll=setInterval(()=>refresh(),demo?3000:5500);
+  }
+  let nextCheck=0;
+  poll=setInterval(()=>{
+    if(document.hidden||busy||reading)return;
+    const now=Date.now();
+    if(now<nextCheck&&live&&announced<=version)return;
+    nextCheck=now+5500;
+    refresh();
+  },demo?3000:1200);
   countdown=setInterval(()=>{
     if (today()!==businessDay && !reading && !busy) {
       if (currentUser()?.role==="vendedor") {
@@ -263,9 +285,9 @@ function subscribe() {
 }
 window.addEventListener("online",()=>refresh(true));
 window.addEventListener("offline",()=>status("Sin conexión · Reintentar",true));
-window.addEventListener("pageshow",()=>refresh(true));
+window.addEventListener("pageshow",()=>refresh());
 window.addEventListener("focus",()=>refresh());
-document.addEventListener("visibilitychange",()=>{if (!document.hidden) refresh(true);});
+document.addEventListener("visibilitychange",()=>{if (!document.hidden) refresh();});
 
 async function perform(cmd, message="", after=null) {
   if (busy || !session) return false;
