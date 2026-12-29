@@ -1,4 +1,21 @@
-# Ventas 7 Chakras · Actualización v20
+# Ventas 7 Chakras · v21
+
+## Tesorería y cierre de caja
+
+- Master, Admin y Supervisor tienen acceso inicial sin token a Tesorería. Vendedor conserva el acceso personal. Master administra la casilla de acceso en Usuarios.
+- En **Cuenta bancaria** selecciona los cobros que ya aparecen en el banco. Indica la fecha de abono. Para diferencias elige solo un cobro y captura el neto real. Confirma por grupos de la misma fecha y concilia con el estado de cuenta. Las transferencias entran directamente. Los importes pendientes quedan fuera del disponible.
+- En **Cuadres** registra el efectivo libre contado, el saldo real del banco y el resguardo del dueño, después de registrar depósitos y gastos. Excluye los fondos de apertura al contar. El primer ajuste concilia el historial con el saldo de arranque. No vuelvas a registrar movimientos cubiertos por ese ajuste.
+- En **Sucursal** reparte el excedente de cada corte. El efectivo permanece en sucursal hasta distribuirlo. El resguardo sigue perteneciendo al negocio. El retiro definitivo reduce el disponible. Las compras de inventario reducen saldo y no se duplican como gasto de venta.
+- Para un pago desde la caja abierta utiliza **Gastos → Registrar gasto de caja**. Usa Tesorería para pagos desde dinero libre, banco o resguardo. Registra cada movimiento una sola vez. Los movimientos de Tesorería no cambian el importe del arqueo del turno.
+- En **Comisiones** establece vigencias con IVA incluido. La más reciente que cubra la fecha del cobro prevalece, salvo en depósitos confirmados. Los reembolsos no presuponen que el banco devuelve comisiones. Verifica diferencias con el banco. Usa una reversión y un nuevo registro para corregir movimientos. La conciliación se conserva y las diferencias posteriores se documentan con un cuadre.
+- **Reportes** agrupa por fecha de la nota y descuenta devoluciones, comisiones y gastos. Las devoluciones en efectivo sobre cajas cerradas afectan la caja abierta del responsable si existe. Los importes de los cierres previos se mantienen.
+- Los movimientos son registros internos. La aplicación no accede a la banca ni ordena transferencias.
+
+## Actualización desde v20
+
+Guarda y valida una copia privada de todas las tablas antes de publicar. En una instalación v20 activa aplica solamente `supabase/03-tesoreria.sql`, publica la función `pos-v20` con sus tres archivos y después el cliente. Conserva la ruta de `supabase/functions/pos-v20/finance.js` en el sitio. No vuelvas a ejecutar las fases de instalación de una tienda nueva. La bitácora financiera es independiente e inmutable desde la aplicación. Una restauración de respaldo que contiene otro historial financiero requiere revisión administrativa.
+
+Las pruebas de la interfaz usan una tienda ficticia. Genera la demostración y ejecuta también `node tests/tesoreria.cjs`. Los pasos siguientes describen la instalación desde cero en un entorno aislado.
 
 La aplicación usa el servicio `pos-v20`. La preparación de la base se separa de la activación para que las cajas de una versión anterior puedan terminar sus operaciones antes de cambiar de sistema. Conserva un respaldo verificable y evita ejecutar los scripts de demostración en el proyecto en uso.
 
@@ -39,7 +56,7 @@ La demostración guarda datos ficticios en el navegador y usa comunicación loca
 **No ejecutes los SQL de este paquete en el proyecto en uso.** El cliente v19 escribe directamente en las tablas. La migración de prueba restringe esos accesos y requiere el servicio v20. Mezclar ambas versiones dejaría equipos antiguos sin posibilidad de guardar. El archivo `00` crea tablas desde cero y está diseñado para fallar si ya existen.
 
 1. Crea un proyecto de pruebas vacío de Supabase y deshabilita el registro público de usuarios. Confirma que es un proyecto distinto al de la tienda. No copies datos privados, claves ni sesiones de producción.
-2. En el editor SQL de ese proyecto ejecuta en orden `supabase/00-tienda-ficticia.sql`, `supabase/01-pruebas.sql` y `supabase/02-activar.sql`. Verifica que `pos_v20_clock` se encuentre en la publicación `supabase_realtime`. Si la publicación no existe, la consulta periódica sirve de respaldo. Consulta la [guía de cambios de PostgreSQL de Supabase](https://supabase.com/docs/guides/realtime/postgres-changes).
+2. En el editor SQL de ese proyecto ejecuta en orden `supabase/00-tienda-ficticia.sql`, `supabase/01-pruebas.sql` , `supabase/02-activar.sql` y `supabase/03-tesoreria.sql`. Verifica que `pos_v20_clock` se encuentre en la publicación `supabase_realtime`. Si la publicación no existe, la consulta periódica sirve de respaldo. Consulta la [guía de cambios de PostgreSQL de Supabase](https://supabase.com/docs/guides/realtime/postgres-changes).
 3. En Authentication crea y confirma las cuentas de prueba `master@ventas7chakras.local`, `admin@ventas7chakras.local`, `supervisor1@ventas7chakras.local`, `vendedor@ventas7chakras.local` y `vendedor2@ventas7chakras.local`. Asigna contraseñas de prueba únicas. Los alias son la parte anterior a la arroba. Las cuentas de esta instalación parten sin ventas ni cajas abiertas.
 4. Desde la raíz del repositorio, con la CLI de Supabase configurada para tu entorno, despliega **solo** la función en el proyecto de pruebas. Sustituye el identificador del ejemplo.
 
@@ -49,7 +66,7 @@ supabase functions deploy pos-v20 --project-ref ID_DEL_PROYECTO_DE_PRUEBAS
 
 La función comprueba la identidad con el servicio de Auth en cada petición, exige un correo confirmado y determina permisos desde el registro del usuario. El archivo `supabase/config.toml` delega la verificación en esa función. Nunca publiques la función sin dicha comprobación. La variable privilegiada `SUPABASE_SERVICE_ROLE_KEY` se usa únicamente en el servidor. Consulta [autorización de funciones](https://supabase.com/docs/guides/functions/auth) y [variables del entorno de Supabase](https://supabase.com/docs/guides/functions/secrets).
 
-5. En una carpeta fuera del repositorio, copia `index.html`, `styles.css`, `app.js`, `service-worker.js`, `manifest.webmanifest` y los cuatro PNG de la raíz. Copia también `cloud-config.example.js` con el nombre `cloud-config.js` en esa carpeta. **No copies ni edites el archivo de conexión de producción.** Define `enabled` como `true`, usa exclusivamente la URL y la clave **publicable** del proyecto de pruebas. No uses la clave de servicio en el navegador. Aloja únicamente esa carpeta en un dominio de pruebas con HTTPS. El cliente necesita conexión y descarga la biblioteca de Supabase desde el CDN, como en v19.
+5. En una carpeta fuera del repositorio, copia `index.html`, `treasury.js`, `supabase/functions/pos-v20/finance.js`, `styles.css`, `app.js`, `service-worker.js`, `manifest.webmanifest` y los cuatro PNG de la raíz. Copia también `cloud-config.example.js` con el nombre `cloud-config.js` en esa carpeta. **No copies ni edites el archivo de conexión de producción.** Define `enabled` como `true`, usa exclusivamente la URL y la clave **publicable** del proyecto de pruebas. No uses la clave de servicio en el navegador. Aloja únicamente esa carpeta en un dominio de pruebas con HTTPS. El cliente necesita conexión y descarga la biblioteca de Supabase desde el CDN, como en v19.
 6. Entra como administrador, configura una clave de **prueba** si la necesitas y abre una caja como vendedor. Repite el recorrido de venta, gasto, devolución y corte en dos dispositivos. Prueba también recargar la sesión y regresar de modo avión. Si una acción queda sin confirmación, revisa actividad y folio antes de repetirla.
 
 ## Verificación local y límites
