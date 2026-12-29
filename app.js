@@ -69,7 +69,7 @@ const getCloudClient=()=>client;
 let session=null, state=seedState(), currentView="dashboard", activeAccountId="cuenta-1";
 let lowStockNotified=new Set();
 let version=-1, businessDay="", offset=0, busy=false, reading=false, deferred=false, generation=0;
-let announced=-1,live=false;
+let announced=-1,live=false,lastSave="";
 let channel=null, poll=null, countdown=null, lastGood=null, savedSnapshot=null;
 let logFilter={who:"",date:"",q:"",page:0};
 let statusText="", stale=false, editVersion=null;
@@ -80,31 +80,41 @@ function status(label, warning=false) {
   const el=document.querySelector("#sync");
   if (el) {
     el.textContent=label;
+    el.title=lastSave?"Último guardado confirmado. Pulsa para actualizar":"Pulsa para actualizar";
     el.classList.toggle("warn",warning);
   }
 }
 function connected() {
   lastGood=new Date().toLocaleTimeString("es-MX",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
-  status((demo?"Prueba local":"Al día")+" · "+lastGood);
+  status((demo?"Prueba local":"v23 · Al día")+" · "+(lastSave||lastGood));
 }
 async function request(cmd) {
   if (demo) return demo.run(session?.userId,cmd);
   if (!client) throw new Error("Falta configurar la nube de pruebas.");
-  const {data,error}=await client.functions.invoke("pos-v20",{body:cmd,signal:timeoutSignal(25000)});
+  const start=performance.now();
+  const {data,error}=await client.functions.invoke("pos-v20",{body:{...cmd,protocol:23},signal:timeoutSignal(25000)});
   if (error) {
     if ([401,403].includes(error.context?.status)) throw Object.assign(new Error("La sesión ya no está autorizada."),{expired:true});
     throw new Error("Sin confirmación del servidor. Actualiza y revisa la actividad antes de repetir.");
   }
   if (data.error) throw new Error(data.error);
+  if(cmd.requestId&&!["login","logout","backup"].includes(cmd.kind))lastSave="Guardado "+((performance.now()-start)/1000).toFixed(2)+" s";
   return data;
 }
+function mergeUpdates(before,updates) {
+  if(!updates.length)return before;
+  const rows=new Map(updates.map(p=>[p.id,p]));
+  const list=before.map(p=>{const value=rows.get(p.id);rows.delete(p.id);return value||p;});
+  return [...rows.values(),...list];
+}
 function accept(result) {
+  const oldSnapshot=savedSnapshot;
   if(result?.delta){
     if(!savedSnapshot||result.base!==version||result.version!==version+1||result.day!==businessDay)throw new Error("Se necesita actualizar la vista. Verifica el folio antes de repetir.");
     const d=result.delta;
-    const rows=new Map(d.products.map(p=>[p.id,p]));
-    const list=savedSnapshot.products.map(p=>{const value=rows.get(p.id);rows.delete(p.id);return value||p;});
-    result.state={...d,products:[...rows.values(),...list],
+    const sales=result.compact?mergeUpdates(savedSnapshot.sales,d.sales):d.sales;
+    const ledger=result.compact&&!Object.hasOwn(d,"ledger")?savedSnapshot.ledger:d.ledger;
+    result.state={...d,sales,ledger,products:mergeUpdates(savedSnapshot.products,d.products),
       operationLog:[...(d.operationLog||[]),...(savedSnapshot.operationLog||[])],
       movements:[...(d.movements||[]),...(savedSnapshot.movements||[])]};
   }
@@ -119,7 +129,17 @@ function accept(result) {
   businessDay=result.day;
   if (!changed && savedSnapshot) {connected();return false;}
   savedSnapshot=result.state;
-  state=normalizeState(structuredClone(savedSnapshot));
+  if(result.delta&&!permissionsChanged&&state.operationLog.length===oldSnapshot.operationLog.length&&state.movements.length===(oldSnapshot.movements?.length||0)) {
+    // Solo normalizar las filas nuevas. Las listas originales permanecen
+    // separadas de la copia editable para revertir formularios rechazados.
+    const changes=normalizeState(structuredClone(result.delta));
+    const products=mergeUpdates(state.products,changes.products);
+    state={...changes,products,
+      sales:result.compact?mergeUpdates(state.sales,changes.sales):changes.sales,
+      ledger:result.compact&&!Object.hasOwn(result.delta,"ledger")?state.ledger:changes.ledger,
+      operationLog:[...changes.operationLog,...state.operationLog],
+      movements:[...changes.movements,...state.movements]};
+  } else state=normalizeState(structuredClone(savedSnapshot));
   if (permissionsChanged) {closeModal(); render();}
   connected();
   return changed;
@@ -137,7 +157,7 @@ function clearSession() {
   disconnect();
   sessionStorage.removeItem(sessionKey);
   session=null;
-  version=-1;announced=-1;deferred=false;
+  version=-1;announced=-1;deferred=false;lastSave="";
   state=seedState();
   logFilter={who:"",date:"",q:"",page:0};
   savedSnapshot=null;
@@ -929,7 +949,7 @@ function renderLogin() {
   applyBranding();
   app.innerHTML = document.querySelector("#login-template").innerHTML;
   document.querySelector(".login-card h1").textContent = siteSettings().welcomeTitle;
-  document.querySelector(".login-card .eyebrow").textContent = siteSettings().institutionName;
+  document.querySelector(".login-card .eyebrow").textContent = siteSettings().institutionName+" · v23";
   document.querySelector(".login-card .muted").textContent = siteSettings().welcomeText;
   document.title = siteSettings().siteName;
   if (demo) {

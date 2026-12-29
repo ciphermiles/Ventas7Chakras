@@ -56,6 +56,11 @@ try {
   assert.equal(admin.state.products[1].units,1);
   const issued=await call("supervisor1","issue",{target:"vendedor",action:"close"});
   const token=issued.state.authTokens[0];
+  const compactNotice=await call("vendedor","read",{since:issued.version-1,baseDay:issued.day,protocol:23});
+  assert.equal(compactNotice.compact,true);
+  assert.equal(compactNotice.delta.sales.length,0);
+  assert.equal(compactNotice.delta.authTokens[0].code,token.code);
+  assert(!("ledger" in compactNotice.delta));
   const notice=await call("vendedor","read",{since:issued.version-1,baseDay:issued.day});
   assert.equal(notice.delta.authTokens[0].code,token.code);
   const privateView=await call("vendedor2","read",{since:issued.version-1,baseDay:issued.day});
@@ -98,6 +103,13 @@ try {
   const card=await fast("admin","sale",opened.version,ticket);
   console.log("Tienda simulada en bytes",Buffer.byteLength(JSON.stringify(before)),"· petición de guardado",bytes);
   assert(bytes<12000);
+  const compressed=await call("master","read",{since:opened.version,baseDay:day,protocol:23});
+  assert.equal(compressed.compact,true);
+  assert.equal(compressed.delta.sales.length,1);
+  assert.equal(compressed.delta.sales[0].ticketFolio,"T-01");
+  const sellerCompact=await call("vendedor","read",{since:opened.version,baseDay:day,protocol:23});
+  assert.equal(sellerCompact.delta.sales.length,0);
+  assert(!JSON.stringify(sellerCompact).includes("T-01"));
   const synced=await call("master","read",{since:opened.version,baseDay:day});
   assert.equal(synced.base,opened.version);
   assert.equal(synced.version,card.version);
@@ -125,7 +137,7 @@ try {
   const key=fin.summarize(current.state).cards[0].key;
   const settled=await financial("master","settle",card.version,{keys:[key],bankDay:day});
   assert.equal(settled.delta.ledger[0].lines[0].net,2889);
-  const remote=await call("admin","read",{since:card.version,baseDay:day});
+  const remote=await call("admin","read",{since:card.version,baseDay:day,protocol:23});
   assert.deepEqual(remote.delta.ledger,settled.delta.ledger);
   const afterDeposit=fin.summarize(settled.delta);
   assert.equal(afterDeposit.balances.bank,2889);
@@ -143,9 +155,10 @@ try {
   assert.equal(fin.summarize(rate.delta).sum.fee,111);
   const counted=await financial("admin","count",rate.version,{from:"bank",amount:2000});
   assert.equal(fin.summarize(counted.delta).balances.bank,2000);
-  const transfer=await financial("admin","transfer",counted.version,{from:"bank",to:"owner",amount:500});
+  const transfer=await financial("admin","transfer",counted.version,{from:"bank",to:"owner",amount:500,protocol:23});
+  assert(transfer.compact&&transfer.delta.ledger.length>0);
   assert.equal(fin.summarize(transfer.delta).balances.owner,500);
-  assert.equal(fin.summarize(transfer.delta).balances.bank,1500);
+  assert.equal(fin.summarize({...transfer.delta,sales:counted.delta.sales}).balances.bank,1500);
   const alloc=await financial("admin","allocation",transfer.version,{cashId:cash.id,parts:{cash:1500,owner:500,bank:0,rent:500,payroll:500,expense:0,withdraw:0}});
   assert.equal(fin.summarize(alloc.delta).balances.cash,1500);
   assert.equal(fin.summarize(alloc.delta).sum.spent,1000);

@@ -37,11 +37,13 @@ const {chromium}=require("playwright"),{pathToFileURL}=require("url"),path=requi
       const {state:delta,...rest}=result;
       delta.products=delta.products.filter(p=>p.id==="p0");
       delta.operationLog=delta.operationLog.slice(0,1);
-      return {...rest,delta,base:cmd.base};
+      delta.sales=delta.sales.slice(0,1);
+      return {...rest,delta,base:cmd.base,compact:true};
     };
   });
   await click("#charge-form .primary");await p.waitForSelector("#charge-form",{state:"hidden"});
   assert.equal(await p.locator("[data-add-product]").count(),6);
+  assert.equal(await p.evaluate(()=>state.sales.length),2);
   const a=await c.newPage();
   a.setDefaultTimeout(5000);
   a.on("pageerror",e=>errors.push(e.message));a.on("dialog",d=>d.accept());
