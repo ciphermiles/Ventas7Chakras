@@ -86,7 +86,7 @@ function status(label, warning=false) {
 }
 function connected() {
   lastGood=new Date().toLocaleTimeString("es-MX",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
-  status((demo?"Prueba local":"v23 · Al día")+" · "+(lastSave||lastGood));
+  status((demo?"Prueba local":"v24 · Al día")+" · "+(lastSave||lastGood));
 }
 async function request(cmd) {
   if (demo) return demo.run(session?.userId,cmd);
@@ -214,7 +214,7 @@ function refreshScreen() {
     return;
   }
   if (currentView==="expenses" && document.querySelector("#expense-list")) {
-    document.querySelector("#expense-list").innerHTML=expenseTable(visibleExpenses().slice(0,15));
+    document.querySelector("#expense-list").innerHTML=expenseReport(expenseRows(),"Gastos recientes",15);
     return;
   }
   if (currentView==="site" || currentView==="backup" || (currentView==="cash" && !openCash() && document.querySelector("#open-cash-form"))) {
@@ -949,7 +949,7 @@ function renderLogin() {
   applyBranding();
   app.innerHTML = document.querySelector("#login-template").innerHTML;
   document.querySelector(".login-card h1").textContent = siteSettings().welcomeTitle;
-  document.querySelector(".login-card .eyebrow").textContent = siteSettings().institutionName+" · v23";
+  document.querySelector(".login-card .eyebrow").textContent = siteSettings().institutionName+" · v24";
   document.querySelector(".login-card .muted").textContent = siteSettings().welcomeText;
   document.title = siteSettings().siteName;
   if (demo) {
@@ -1020,6 +1020,7 @@ function sellerDashboard(root) {
     </div>
     <div class="actions">${["pos","cash","expenses"].filter(x=>canAccess(x)).map(x=>`<button class="${x==="pos"?"primary":"ghost"}" data-go="${x}">${{pos:"Ir a vender",cash:"Mi caja",expenses:"Mis gastos"}[x]}</button>`).join("")}</div>
     ${personalSummary(current,expenses)}
+    ${canAccess("expenses")?expenseReport(expenseRows({from:today(),to:today()}),"Mis gastos de hoy",8):""}
     ${canAccess("sales")?`<section class="panel"><div class="split"><h2>Mis ventas de hoy</h2><span class="badge">${today()}</span></div>
       <label>Buscar por folio o producto<input type="search" id="my-search" placeholder="Escribe para buscar"></label>
       <div id="my-list"></div></section>`:""}
@@ -1193,27 +1194,28 @@ async function restoreBackup() {
 function renderDashboard(root) {
   if (currentUser().role==="vendedor") return sellerDashboard(root);
   const date = today();
-  const sales = state.sales.filter(sale => sale.date === date && sale.status !== "cancelada");
-  const expenses = state.expenses.filter(expense => expense.date === date);
-  const totalSales = sales.reduce((sum, sale) => sum + sale.total, 0);
+  const view=financialView({from:date,to:date});
+  const {sales,sum:numbers}=view;
+  const totalSales=numbers.gross/100;
   const totalCost = sales.flatMap(sale => sale.items).reduce((sum, item) => sum + itemNetCost(item), 0);
-  const numbers=fin.summarize(state,{from:date,to:date}).sum;
   const totalExpenses=numbers.spent/100;
   const lowProducts = state.products.filter(product => product.active && product.units <= product.minStock);
   const topProducts = topSoldProducts(sales, 6);
   const noMovementProducts = productsWithoutMovement(30).slice(0, 6);
   root.innerHTML = `
-    ${teamSummary()}
+    ${periodCards(numbers,"Efectivo libre en sucursal · hoy")}
+    ${expenseReport(view.expenseRows,"Gastos de hoy",8)}
     <div class="grid cols-4">
       ${metric("Ventas del día", money.format(totalSales))}
       ${metric("Ganancia antes de gastos", money.format(totalSales - totalCost))}
       ${metric("Gastos del día", money.format(totalExpenses))}
       ${metric("Ganancia neta", money.format(totalSales - totalCost - totalExpenses - numbers.fee/100))}
     </div>
+    ${teamSummary()}
     ${activityPanel()}
     <div class="grid cols-2">
       <div class="panel">
-        <h2>Cobros de hoy</h2>${incomeCards(numbers)}
+        <h2>Cobros de hoy</h2>${incomeCards(numbers,true)}
       </div>
       <div class="panel">
         <h2>Más vendido hoy</h2>
@@ -2013,7 +2015,6 @@ function deleteProduct(productId) {
 
 function renderExpenses(root) {
   const cash = openCash();
-  const expenses = visibleExpenses();
   root.innerHTML = `
     <div class="grid cols-2">
       <div class="panel">
@@ -2027,8 +2028,7 @@ function renderExpenses(root) {
         </form>
       </div>
       <div class="panel">
-        <h2>${can("admin", "supervisor") ? "Gastos recientes" : "Mis gastos de caja"}</h2>
-        <div id="expense-list">${expenseTable(expenses.slice(0,15))}</div>
+        <div id="expense-list">${expenseReport(expenseRows(),currentUser().role==="vendedor"?"Mis gastos de hoy":"Gastos recientes",15)}</div>
       </div>
     </div>
   `;
@@ -2233,12 +2233,10 @@ function drawReports() {
   const start = document.querySelector("#report-start").value;
   const end = document.querySelector("#report-end").value;
   const filter={from:start,to:end,user:document.querySelector("#by-user").value,cashId:document.querySelector("#by-cash").value};
-  const f=fin.summarize(state,filter);
+  const f=financialView(filter);
   const sales=f.sales;
-  const match=e=>(!start||e.date>=start)&&(!end||e.date<=end)&&(!filter.user||filter.user===e.userId)&&(!filter.cashId||filter.cashId===e.cashId);
-  const expenses=[...state.expenses.filter(match),...state.ledger.filter(e=>e.spent&&match(e)).map(e=>({...e,description:e.reason,amount:e.spent/100}))];
-  const rows = sales.flatMap(sale => sale.items.map(item => ({ type: `producto/${sale.paymentMethod || "efectivo"}`, date: sale.date, time: sale.time, name: `${escapeHtml(item.name)} (${item.optionName || "Unidad"}) - Nota ${sale.ticketFolio || "-"}`, qty: item.qty - (item.returnedQty || 0), cost: itemNetCost(item), sold: itemNetSold(item), profit: itemNetProfit(item) })));
-  expenses.forEach(expense => rows.push({ type: "gasto", date: expense.date, time: expense.time, name: expense.description, qty: 1, cost: 0, sold: -expense.amount, profit: -expense.amount }));
+  const range=!start&&!end?"Todo el historial":start===end?start:(start||"Inicio")+" al "+(end||"último registro");
+  const rows = sales.flatMap(sale => sale.items.map(item => ({ type: `producto/${escapeHtml(sale.paymentMethod || "efectivo")}`, date: sale.date, time: sale.time, name: `${item.name} (${item.optionName || "Unidad"}) - Nota ${sale.ticketFolio || "-"}`, qty: item.qty - (item.returnedQty || 0), cost: itemNetCost(item), sold: itemNetSold(item), profit: itemNetProfit(item) })));
   const sellerTotals = sales.reduce((map, sale) => {
     const current = map.get(sale.userId) || { userId: sale.userId, sales: 0, total: 0 };
     current.sales += 1;
@@ -2246,17 +2244,20 @@ function drawReports() {
     map.set(sale.userId, current);
     return map;
   }, new Map());
-  const totals = rows.reduce((acc, row) => {
-    acc.cost += row.cost;
-    acc.sold += row.sold;
-    acc.profit += row.profit;
-    return acc;
-  }, { cost: 0, sold: 0, profit: 0 });
+  for(const e of f.expenseRows){
+    const current=sellerTotals.get(e.userId)||{userId:e.userId,sales:0,total:0};
+    current.spent=(current.spent||0)+e.value;
+    sellerTotals.set(e.userId,current);
+  }
+  const cost=rows.reduce((sum,row)=>sum+row.cost,0);
+  const net=(f.sum.gross-f.sum.spent-f.sum.fee)/100-cost;
   document.querySelector("#report-content").innerHTML = `
+    ${periodCards(f.sum,"Efectivo libre en sucursal · "+escapeHtml(range))}
+    ${expenseReport(f.expenseRows)}
     <div class="grid cols-3">
-      ${metric("Lo que costo", money.format(totals.cost))}
+      ${metric("Costo de productos", money.format(cost))}
       ${metric("Ventas antes de gastos", mx(f.sum.gross))}
-      ${metric("Ganancia neta", money.format(totals.profit-f.sum.fee/100))}
+      ${metric("Ganancia neta", money.format(net))}
     </div>
     ${dailyReport(f)}
     <div class="grid cols-2">
@@ -2265,11 +2266,11 @@ function drawReports() {
         ${topSoldProducts(sales, 10).length ? topProductsTable(topSoldProducts(sales, 10)) : `<p class="empty">Sin ventas en el periodo.</p>`}
       </div>
       <div class="panel">
-        <h2>Ventas por usuario</h2>
-        ${sellerTotals.size ? `<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Ventas</th><th>Total</th></tr></thead><tbody>${[...sellerTotals.values()].map(row => `<tr><td>${escapeHtml(userName(row.userId))}</td><td>${row.sales}</td><td>${money.format(row.total)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin ventas por usuario.</p>`}
+        <h2>Ventas y gastos por usuario</h2>
+        ${sellerTotals.size ? `<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Ventas</th><th>Cobros</th><th>Gastos</th><th>Tras gastos, antes de comisión</th></tr></thead><tbody>${[...sellerTotals.values()].map(row => `<tr><td>${escapeHtml(userName(row.userId))}</td><td>${row.sales}</td><td>${money.format(row.total)}</td><td>${mx(row.spent||0)}</td><td>${mx(fin.cents(row.total)-(row.spent||0))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin ventas por usuario.</p>`}
       </div>
     </div>
-    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Tipo</th><th>Nombre</th><th>Fecha</th><th>Hora</th><th>Cantidad</th><th>Lo que costo</th><th>Venta o gasto</th><th>Ganancia</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.type}</td><td>${escapeHtml(row.name)}</td><td>${row.date}</td><td>${row.time}</td><td>${row.qty}</td><td>${money.format(row.cost)}</td><td>${money.format(row.sold)}</td><td>${money.format(row.profit)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin movimientos para este periodo.</p>`}
+    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Tipo</th><th>Nombre</th><th>Fecha</th><th>Hora</th><th>Cantidad</th><th>Lo que costo</th><th>Venta</th><th>Ganancia</th></tr></thead><tbody>${rows.map(row => `<tr><td>${row.type}</td><td>${escapeHtml(row.name)}</td><td>${row.date}</td><td>${row.time}</td><td>${row.qty}</td><td>${money.format(row.cost)}</td><td>${money.format(row.sold)}</td><td>${money.format(row.profit)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">Sin ventas para este periodo.</p>`}
   `;
 }
 
@@ -2524,10 +2525,6 @@ function backupTable() {
   return `<div class="table-wrap"><table><thead><tr><th>Archivo</th><th>Tipo</th><th>Fecha</th><th>Hora</th><th>Usuario</th><th>Acciones</th></tr></thead><tbody>${state.backups.map(backup => `<tr><td>${escapeHtml(backup.filename)}</td><td>${backup.kind || "manual"}</td><td>${backup.date}</td><td>${backup.time}</td><td>${escapeHtml(userName(backup.userId))}</td><td><button class="tiny" data-download-backup="${backup.id}">Descargar</button></td></tr>`).join("")}</tbody></table></div>`;
 }
 
-function expenseTable(expenses) {
-  if (!expenses.length) return `<p class="empty">No hay gastos registrados.</p>`;
-  return `<div class="table-wrap"><table><thead><tr><th>Descripcion</th><th>Monto</th><th>Fecha</th><th>Usuario</th></tr></thead><tbody>${expenses.map(expense => `<tr><td>${escapeHtml(expense.description)}</td><td>${money.format(expense.amount)}</td><td>${expense.date} ${expense.time}</td><td>${escapeHtml(userName(expense.userId))}</td></tr>`).join("")}</tbody></table></div>`;
-}
 
 function movementTable(movements) {
   if (!movements.length) return `<p class="empty">Sin movimientos de inventario.</p>`;
