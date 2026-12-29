@@ -9,6 +9,7 @@ const headers = {
   "Access-Control-Allow-Origin":"*",
   "Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods":"POST, OPTIONS",
+  "Access-Control-Max-Age":"600",
   "Cache-Control":"no-store"
 };
 async function database(path:string, args?:unknown) {
@@ -21,13 +22,6 @@ async function database(path:string, args?:unknown) {
   return await res.json();
 }
 const db = {
-  async read() {
-    const result=await database("rpc/pos_v20_read",{});
-    if (!result?.doc) throw new PosError("La tienda está en mantenimiento. Vuelve a intentarlo en unos minutos.");
-    return result;
-  },
-  commit:(expected:number,doc:unknown,control:unknown,changes:unknown)=>
-    database("rpc/pos_v20_commit",{expected,doc,control,changes}),
   async backups(id:string|null) {
     const fields="id,backup_type,created_by,filename,created_at"+(id?",state":"");
     const filter=id?"&id=eq."+encodeURIComponent(id):"&order=created_at.desc&limit=30";
@@ -37,6 +31,24 @@ const db = {
   }
 };
 
+// No se aceptan parches del navegador. Se construyen desde dos versiones del
+// documento leídas y validadas en el servidor. El historial solo admite altas.
+type Row=Record<string,any>;
+function diff(previous:Row,next:Row) {
+  const patch:Row={};
+  for(const key of ["products","sales","movements","operationLog","settings","users","expenses","cashRegisters","returns","cancellations","categories","backups","announcements","authTokens"]){
+    const value=next[key];
+    if(key==="movements"||key==="operationLog"){
+      const count=value.length-(previous[key]?.length||0);
+      if(count>0) patch[key]=value.slice(0,count);
+    }else if(key==="products"||key==="sales"){
+      const old=new Map(previous[key].map((p:Row)=>[p.id,JSON.stringify(p)] as const));
+      const rows=value.filter((p:Row)=>JSON.stringify(p)!==old.get(p.id));
+      if(rows.length)patch[key]=rows;
+    }else if(JSON.stringify(value)!==JSON.stringify(previous[key])) patch[key]=value;
+  }
+  return patch;
+}
 Deno.serve(async request=>{
   if(request.method==="OPTIONS") return new Response(null,{headers});
   const send=(data:unknown,status=200)=>Response.json(data,{status,headers});
@@ -52,8 +64,26 @@ Deno.serve(async request=>{
     const cmd=await request.json();
     // Auth ya verificó la firma y la identidad. También se rechazan sesiones
     // anteriores a un cierre administrativo aunque su token aún no haya vencido.
-    const checkedDb={...db,async read(){
-      const row=await db.read();
+    let previous:Row={};
+    const checkedDb={...db,
+    commit:(expected:number,doc:Row,control:Row,changes:Row)=>{
+      const complete=cmd.kind==="restore";
+      const patch=complete?doc:diff(previous,doc);
+      return database("rpc/pos_v21_commit",{expected,patch,control,changes,complete});
+    },
+    async read(){
+      const slim=["sale","history","append","refund","cancel","close","open","issue","revoke","expense","finance","logout","pin","edit"].includes(cmd.kind)
+        && cmd.event?.tableName!=="users" && Number.isSafeInteger(cmd.base) && cmd.base>=0;
+      let ids:string[]=[];
+      if(["sale","history","append"].includes(cmd.kind)&&Array.isArray(cmd.lines))ids=cmd.lines.map((p:Row)=>p.productId);
+      if(cmd.kind==="edit"&&cmd.event?.tableName==="products")ids=[cmd.event.recordId];
+      const venta=["refund","cancel"].includes(cmd.kind)?cmd.saleId:null;
+      const read=(base:number|null)=>database("rpc/pos_v21_read",{base,ids,venta:venta??null});
+      let row=await read(slim?cmd.base:null);
+      if(!row?.doc)throw new PosError("Tienda no disponible.");
+      const day=new Date().toLocaleDateString("sv-SE",{timeZone:"America/Mexico_City"});
+      if(row.slim&&(cmd.baseDay!==day||row.control?.processed?.some((k:string)=>k.endsWith(":"+cmd.requestId))))row=await read(null);
+      previous=structuredClone(row.doc);
       const cutoff=row.control?.reauthAfter?.[identity.id];
       if(cutoff) {
         let issued=0;

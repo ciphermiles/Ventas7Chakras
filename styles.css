@@ -285,3 +285,14 @@ td .actions { min-width:8rem; }
 .sale-entry strong { font-size:1.1rem; font-variant-numeric:tabular-nums; }
 .sale-entry .muted { font-size:.95rem; }
 .sale-entry .actions button { flex:1 1 7rem; }
+
+.money-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.75rem;align-items:stretch}
+.money-cards .metric{min-width:0;border-left:4px solid var(--primary,#6f3aa8)}
+.money-cards .metric:nth-child(3n){border-left-color:#168060}
+.money-cards strong,.money-cards span{overflow-wrap:anywhere}
+.pending{pointer-events:none;z-index:9999}
+#view-root details>summary{font-weight:700;cursor:pointer;padding:.6rem}
+#view-root .toolbar label{min-width:0;max-width:100%}
+#view-root .toolbar select{max-width:100%}
+#view-root input[data-pick]{width:1.4rem;height:1.4rem}
+#finance-form .grid{min-width:0}

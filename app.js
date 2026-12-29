@@ -11,6 +11,7 @@ const VIEW_ACCESS = [
   { id: "expenses", label: "Gastos" },
   { id: "sales", label: "Ventas" },
   { id: "cash", label: "Caja" },
+  { id: "treasury", label: "Tesorería" },
   { id: "reports", label: "Reportes" },
   { id: "authorizations", label: "Autorizaciones" },
   { id: "site", label: "Sitio" },
@@ -22,15 +23,15 @@ const DEFAULT_ACCESS = {
   master: Object.fromEntries(VIEW_ACCESS.map(item => [item.id, true])),
   admin: {
     dashboard: true, pos: true, inventory: true, expenses: true, sales: true, cash: true,
-    reports: true, authorizations: true, site: true, users: true, backup: true
+    treasury: true, reports: true, authorizations: true, site: true, users: true, backup: true
   },
   supervisor: {
     dashboard: true, pos: true, inventory: true, expenses: true, sales: true, cash: true,
-    reports: true, authorizations: true, site: false, users: false, backup: false
+    treasury: true, reports: true, authorizations: true, site: false, users: false, backup: false
   },
   vendedor: {
     dashboard: true, pos: true, inventory: false, expenses: true, sales: true, cash: true,
-    reports: false, authorizations: false, site: false, users: false, backup: false
+    treasury: false, reports: false, authorizations: false, site: false, users: false, backup: false
   }
 };
 
@@ -68,6 +69,7 @@ const getCloudClient=()=>client;
 let session=null, state=seedState(), currentView="dashboard", activeAccountId="cuenta-1";
 let lowStockNotified=new Set();
 let version=-1, businessDay="", offset=0, busy=false, reading=false, deferred=false, generation=0;
+let announced=-1;
 let channel=null, poll=null, countdown=null, lastGood=null, savedSnapshot=null;
 let logFilter={who:"",date:"",q:"",page:0};
 let statusText="", stale=false, editVersion=null;
@@ -97,6 +99,15 @@ async function request(cmd) {
   return data;
 }
 function accept(result) {
+  if(result?.delta){
+    if(!savedSnapshot||result.base!==version||result.version!==version+1||result.day!==businessDay)throw new Error("Se necesita actualizar la vista. Verifica el folio antes de repetir.");
+    const d=result.delta;
+    const rows=new Map(d.products.map(p=>[p.id,p]));
+    const list=savedSnapshot.products.map(p=>{const value=rows.get(p.id);rows.delete(p.id);return value||p;});
+    result.state={...d,products:[...rows.values(),...list],
+      operationLog:[...(d.operationLog||[]),...(savedSnapshot.operationLog||[])],
+      movements:[...(d.movements||[]),...(savedSnapshot.movements||[])]};
+  }
   if (!result?.state || result.version<version) return false;
   if (session && session.userId!==result.userId) throw Object.assign(new Error("Sesión modificada."),{expired:true});
   const changed=result.version!==version || businessDay!==result.day;
@@ -107,8 +118,8 @@ function accept(result) {
   version=result.version;
   businessDay=result.day;
   if (!changed && savedSnapshot) {connected();return false;}
-  savedSnapshot=structuredClone(result.state);
-  state=normalizeState(result.state);
+  savedSnapshot=result.state;
+  state=normalizeState(structuredClone(savedSnapshot));
   if (permissionsChanged) {closeModal(); render();}
   connected();
   return changed;
@@ -125,7 +136,7 @@ function clearSession() {
   disconnect();
   sessionStorage.removeItem(sessionKey);
   session=null;
-  version=-1;
+  version=-1;announced=-1;
   state=seedState();
   logFilter={who:"",date:"",q:"",page:0};
   savedSnapshot=null;
@@ -205,7 +216,7 @@ function timeoutSignal(ms) {
 }
 async function refresh(force=false) {
   if (!session || document.hidden && !force) return;
-  if (busy || reading) {deferred=true;return;}
+  if (busy || reading) {if(force)deferred=true;return;}
   const epoch=generation;
   reading=true;
   try {
@@ -230,9 +241,10 @@ function subscribe() {
   if (demo) demo.on(()=>refresh(true));
   else channel=client.channel("ch7-v20-"+crypto.randomUUID())
     .on("postgres_changes",{event:"UPDATE",schema:"public",table:"pos_v20_clock"},event=>{
-      if (Number(event.new.revision)>version) refresh(true);
+      announced=Math.max(announced,Number(event.new.revision));
+      if (announced>version&&!busy&&!reading) refresh(true);
     }).subscribe(s=>{
-      if (s==="SUBSCRIBED") refresh(true);
+      if (s==="SUBSCRIBED") refresh();
       if (["CHANNEL_ERROR","TIMED_OUT","CLOSED"].includes(s)) status("Reconectando · Actualizar",true);
     });
   poll=setInterval(()=>refresh(),demo?3000:5500);
@@ -263,8 +275,14 @@ async function perform(cmd, message="", after=null) {
   status("Guardando…");
   const form=document.querySelector(".modal-card") || document.querySelector("#view-root");
   if (form) form.inert=true;
+  document.querySelector(".toast")?.remove();
+  const saving=document.createElement("div");
+  saving.className="toast pending";
+  saving.setAttribute("role","status");
+  saving.textContent=["sale","append"].includes(cmd.kind)?"Confirmando cobro…":"Guardando…";
+  document.body.append(saving);
   try {
-    const result=await request({...cmd,requestId:id});
+    const result=await request({...cmd,base:version,baseDay:businessDay,requestId:id});
     if (generation!==epoch) return false;
     accept(result);
     if (after) after(result);
@@ -272,6 +290,7 @@ async function perform(cmd, message="", after=null) {
       closeModal();
       render();
       if (message) toast(message);
+      if(cmd.kind==="close")distributionAfterClose(cmd.cashId);
     }
     return true;
   } catch (e) {
@@ -286,7 +305,8 @@ async function perform(cmd, message="", after=null) {
     toast(e.message);
     return false;
   } finally {
-    busy=false;
+    saving.remove();busy=false;
+    if(announced>version)deferred=true;
     if (form) form.inert=false;
     if (deferred && !reading) {deferred=false;queueMicrotask(()=>refresh(true));}
   }
@@ -423,6 +443,7 @@ function normalizeState(data) {
   data.operationLog = data.operationLog || [];
   data.backups = data.backups || [];
   data.authTokens = data.authTokens || [];
+  data.ledger = data.ledger || [];
   data.users = data.users.map(normalizeUser);
   data.products = data.products.map(normalizeProduct);
   return data;
@@ -854,7 +875,7 @@ function render() {
   document.querySelector("#logout").onclick=()=>{drawer.close();logout();};
   paintTokens();
   const root=document.querySelector("#view-root");
-  ({dashboard:renderDashboard,pos:renderPos,inventory:renderInventory,expenses:renderExpenses,sales:renderSales,cash:renderCash,reports:renderReports,
+  ({dashboard:renderDashboard,pos:renderPos,inventory:renderInventory,expenses:renderExpenses,sales:renderSales,cash:renderCash,treasury:renderTreasury,reports:renderReports,
     authorizations:renderAuthorizations,site:renderSite,users:renderUsers,backup:renderBackup}[currentView])(root);
 }
 function viewHeader() {
@@ -865,6 +886,7 @@ function viewHeader() {
     expenses: "Gastos",
     sales: "Ventas",
     cash: "Caja",
+    treasury: "Tesorería",
     reports: "Reportes",
     authorizations: "Autorizaciones",
     site: "Sitio web",
@@ -955,6 +977,7 @@ function sellerDashboard(root) {
     ${canAccess("cash")?metric("Mi caja",openCash()?"Abierta":"Cerrada"):""}
     </div>
     <div class="actions">${["pos","cash","expenses"].filter(x=>canAccess(x)).map(x=>`<button class="${x==="pos"?"primary":"ghost"}" data-go="${x}">${{pos:"Ir a vender",cash:"Mi caja",expenses:"Mis gastos"}[x]}</button>`).join("")}</div>
+    ${personalSummary(current,expenses)}
     ${canAccess("sales")?`<section class="panel"><div class="split"><h2>Mis ventas de hoy</h2><span class="badge">${today()}</span></div>
       <label>Buscar por folio o producto<input type="search" id="my-search" placeholder="Escribe para buscar"></label>
       <div id="my-list"></div></section>`:""}
@@ -1088,10 +1111,10 @@ function handleOpenCash(event) {
 }
 function registerTotals(cash) {
   if (cash.totals) return cash.totals;
-  const sales=state.sales.filter(s=>s.cashId===cash.id && s.status!=="cancelada");
-  const sum=method=>sales.reduce((n,s)=>n+salePaymentAmount(s,method),0);
+  const payments=state.sales.filter(v=>v.status!=="cancelada").flatMap(v=>salePayments(v).filter(p=>(p.drawerId||v.cashId)===cash.id));
+  const sum=method=>payments.reduce((n,p)=>n+(p.method===method?p.amount:0),0);
   return {efectivo:sum("efectivo"),tarjeta:sum("tarjeta"),transferencia:sum("transferencia"),
-    sold:sales.reduce((n,s)=>n+s.total,0),spent:state.expenses.filter(e=>e.cashId===cash.id).reduce((n,e)=>n+e.amount,0)};
+    sold:payments.reduce((n,p)=>n+p.amount,0),spent:state.expenses.filter(e=>e.cashId===cash.id).reduce((n,e)=>n+e.amount,0)};
 }
 function closeCash() {
   const cash=openCash();
@@ -1132,27 +1155,23 @@ function renderDashboard(root) {
   const expenses = state.expenses.filter(expense => expense.date === date);
   const totalSales = sales.reduce((sum, sale) => sum + sale.total, 0);
   const totalCost = sales.flatMap(sale => sale.items).reduce((sum, item) => sum + itemNetCost(item), 0);
-  const totalExpenses = expenses.reduce((sum, expense) => sum + expense.amount, 0);
+  const numbers=fin.summarize(state,{from:date,to:date}).sum;
+  const totalExpenses=numbers.spent/100;
   const lowProducts = state.products.filter(product => product.active && product.units <= product.minStock);
-  const cashSales = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "efectivo"), 0);
-  const cardTransferSales = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "tarjeta") + salePaymentAmount(sale, "transferencia"), 0);
   const topProducts = topSoldProducts(sales, 6);
   const noMovementProducts = productsWithoutMovement(30).slice(0, 6);
   root.innerHTML = `
+    ${teamSummary()}
     <div class="grid cols-4">
       ${metric("Ventas del día", money.format(totalSales))}
       ${metric("Ganancia antes de gastos", money.format(totalSales - totalCost))}
       ${metric("Gastos del día", money.format(totalExpenses))}
-      ${metric("Ganancia neta", money.format(totalSales - totalCost - totalExpenses))}
+      ${metric("Ganancia neta", money.format(totalSales - totalCost - totalExpenses - numbers.fee/100))}
     </div>
     ${activityPanel()}
     <div class="grid cols-2">
       <div class="panel">
-        <h2>Resumen de cobros</h2>
-        <div class="grid cols-2">
-          ${metric("Efectivo", money.format(cashSales))}
-          ${metric("Tarjeta / transferencia", money.format(cardTransferSales))}
-        </div>
+        <h2>Cobros de hoy</h2>${incomeCards(numbers)}
       </div>
       <div class="panel">
         <h2>Más vendido hoy</h2>
@@ -1299,7 +1318,9 @@ function addAccount() {
   render();
 }
 
-function renderProductButtons() {
+let productLimit=40;
+function renderProductButtons(event) {
+  if(event?.target||!document.querySelector("#more-products"))productLimit=40;
   const search = document.querySelector("#product-search")?.value.toLowerCase() || "";
   const categoryId = document.querySelector("#category-filter")?.value || "";
   const products = state.products
@@ -1307,13 +1328,20 @@ function renderProductButtons() {
     .filter(product => !categoryId || product.categoryId === categoryId)
     .filter(product => !search || `${escapeHtml(product.name)} ${escapeHtml(product.code)}`.toLowerCase().includes(search));
   document.querySelector("#product-list").innerHTML = products.length
-    ? products.map(product => `
+    ? products.slice(0,productLimit).map(product => `
       <button class="product-button" data-add-product="${product.id}">
         <strong>${escapeHtml(product.name)}</strong>
         <small>${escapeHtml(product.code)}</small>
         <small>${money.format(product.price)} | quedan ${unitLabel(product)}</small>
       </button>`).join("")
     : `<p class="empty">No se encontraron productos.</p>`;
+  if(products.length>productLimit){
+    const more=document.createElement("button");
+    more.id="more-products";more.className="ghost";
+    more.textContent="Ver más · "+productLimit+" de "+products.length;
+    more.onclick=()=>{productLimit+=40;renderProductButtons();};
+    document.querySelector("#product-list").append(more);
+  }
   document.querySelectorAll("[data-add-product]").forEach(button => {
     button.addEventListener("click", () => {
       const product = state.products.find(item => item.id === button.dataset.addProduct);
@@ -1947,7 +1975,8 @@ function renderExpenses(root) {
   root.innerHTML = `
     <div class="grid cols-2">
       <div class="panel">
-        <h2>Registrar gasto o retiro</h2>
+        <h2>Registrar gasto de caja</h2>
+        ${canAccess("treasury")?'<div class="actions"><button class="ghost" id="external-expense">Gasto de sucursal, banco o resguardo</button><button class="ghost" id="withdraw">Retiro</button></div>':""}
         <form id="expense-form" class="stack">
           <label>Descripcion <textarea name="description" required placeholder="Ej. Retiro para proveedor"></textarea></label>
           <label>Monto <input name="amount" type="number" min="0.01" step="0.01" required></label>
@@ -1961,6 +1990,8 @@ function renderExpenses(root) {
       </div>
     </div>
   `;
+  root.querySelector("#external-expense")?.addEventListener("click",()=>financeForm("expense",{source:"bank"}));
+  root.querySelector("#withdraw")?.addEventListener("click",()=>financeForm("withdraw"));
   document.querySelector("#expense-form").addEventListener("submit", event => {
     event.preventDefault();
     if (!openCash()) return toast("No hay caja abierta");
@@ -2126,6 +2157,7 @@ function cashSummary(cash) {
       ${metric("Transferencia", money.format(transferSold))}
       ${metric("Tarjeta/transferencia", money.format(ticketSold))}
       ${metric("Gastos", money.format(spent))}
+      ${metric("Efectivo libre", money.format(cashSold-spent))}
       ${metric("Esperado en caja", money.format(expected))}
       ${metric("Cuadre completo", money.format(expectedWithTickets))}
     </div>
@@ -2143,9 +2175,13 @@ function renderReports(root) {
         <label>Desde <input type="date" id="report-start" value="${today()}"></label>
         <label>Hasta <input type="date" id="report-end" value="${today()}"></label>
       </div>
+      ${reportTools()}
       <div id="report-content"></div>
     </div>
   `;
+  root.querySelector("#preset").onchange=e=>reportDates(e.target.value);
+  for(const el of root.querySelectorAll("#by-user,#by-cash,#by-pay"))el.onchange=drawReports;
+  for(const el of root.querySelectorAll("input[type=date]"))el.onchange=()=>root.querySelector("#preset").value="dates";
   document.querySelector("#report-start").addEventListener("change", drawReports);
   document.querySelector("#report-end").addEventListener("change", drawReports);
   drawReports();
@@ -2154,13 +2190,13 @@ function renderReports(root) {
 function drawReports() {
   const start = document.querySelector("#report-start").value;
   const end = document.querySelector("#report-end").value;
-  const sales = state.sales.filter(sale => sale.date >= start && sale.date <= end && sale.status !== "cancelada");
-  const expenses = state.expenses.filter(expense => expense.date >= start && expense.date <= end);
+  const filter={from:start,to:end,user:document.querySelector("#by-user").value,cashId:document.querySelector("#by-cash").value};
+  const f=fin.summarize(state,filter);
+  const sales=f.sales;
+  const match=e=>(!start||e.date>=start)&&(!end||e.date<=end)&&(!filter.user||filter.user===e.userId)&&(!filter.cashId||filter.cashId===e.cashId);
+  const expenses=[...state.expenses.filter(match),...state.ledger.filter(e=>e.spent&&match(e)).map(e=>({...e,description:e.reason,amount:e.spent/100}))];
   const rows = sales.flatMap(sale => sale.items.map(item => ({ type: `producto/${sale.paymentMethod || "efectivo"}`, date: sale.date, time: sale.time, name: `${escapeHtml(item.name)} (${item.optionName || "Unidad"}) - Nota ${sale.ticketFolio || "-"}`, qty: item.qty - (item.returnedQty || 0), cost: itemNetCost(item), sold: itemNetSold(item), profit: itemNetProfit(item) })));
   expenses.forEach(expense => rows.push({ type: "gasto", date: expense.date, time: expense.time, name: expense.description, qty: 1, cost: 0, sold: -expense.amount, profit: -expense.amount }));
-  const cashTotal = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "efectivo"), 0);
-  const cardTotal = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "tarjeta"), 0);
-  const transferTotal = sales.reduce((sum, sale) => sum + salePaymentAmount(sale, "transferencia"), 0);
   const sellerTotals = sales.reduce((map, sale) => {
     const current = map.get(sale.userId) || { userId: sale.userId, sales: 0, total: 0 };
     current.sales += 1;
@@ -2177,14 +2213,10 @@ function drawReports() {
   document.querySelector("#report-content").innerHTML = `
     <div class="grid cols-3">
       ${metric("Lo que costo", money.format(totals.cost))}
-      ${metric("Venta total", money.format(totals.sold))}
-      ${metric("Ganancia neta", money.format(totals.profit))}
+      ${metric("Ventas antes de gastos", mx(f.sum.gross))}
+      ${metric("Ganancia neta", money.format(totals.profit-f.sum.fee/100))}
     </div>
-    <div class="grid cols-3">
-      ${metric("Efectivo", money.format(cashTotal))}
-      ${metric("Tarjeta", money.format(cardTotal))}
-      ${metric("Transferencia", money.format(transferTotal))}
-    </div>
+    ${dailyReport(f)}
     <div class="grid cols-2">
       <div class="panel">
         <h2>Productos mas vendidos</h2>
@@ -2363,8 +2395,9 @@ function userModal(userId) {
   function syncAvailableViews(role) {
     form.querySelectorAll("[name='access']").forEach(box=>{
       const seller=role==="vendedor";
-      box.disabled=targetIsMaster || seller && (!SELLER_VIEWS.includes(box.value) || box.value==="dashboard") || role==="supervisor" && ["backup","site","users"].includes(box.value);
-      if (!targetIsMaster && box.disabled) box.checked=box.value==="dashboard";
+      box.disabled=targetIsMaster || box.value==="treasury"&&!actorIsMaster || seller && (!SELLER_VIEWS.includes(box.value) || box.value==="dashboard") || role==="supervisor" && ["backup","site","users"].includes(box.value);
+      if (!targetIsMaster && box.disabled && box.value!=="treasury") box.checked=box.value==="dashboard";
+      if(seller&&box.value==="treasury")box.checked=false;
     });
   }
   syncAvailableViews(user.role);

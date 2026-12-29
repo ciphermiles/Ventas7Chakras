@@ -1,3 +1,4 @@
+import "./finance.js";
 const VIEW_ACCESS = [
   { id: "dashboard", label: "Dashboard" },
   { id: "pos", label: "Punto de venta" },
@@ -5,6 +6,7 @@ const VIEW_ACCESS = [
   { id: "expenses", label: "Gastos" },
   { id: "sales", label: "Ventas" },
   { id: "cash", label: "Caja" },
+  { id: "treasury", label: "Tesorería" },
   { id: "reports", label: "Reportes" },
   { id: "authorizations", label: "Autorizaciones" },
   { id: "site", label: "Sitio" },
@@ -16,15 +18,15 @@ const DEFAULT_ACCESS = {
   master: Object.fromEntries(VIEW_ACCESS.map(item => [item.id, true])),
   admin: {
     dashboard: true, pos: true, inventory: true, expenses: true, sales: true, cash: true,
-    reports: true, authorizations: true, site: true, users: true, backup: true
+    treasury: true, reports: true, authorizations: true, site: true, users: true, backup: true
   },
   supervisor: {
     dashboard: true, pos: true, inventory: true, expenses: true, sales: true, cash: true,
-    reports: true, authorizations: true, site: false, users: false, backup: false
+    treasury: true, reports: true, authorizations: true, site: false, users: false, backup: false
   },
   vendedor: {
     dashboard: true, pos: true, inventory: false, expenses: true, sales: true, cash: true,
-    reports: false, authorizations: false, site: false, users: false, backup: false
+    treasury: false, reports: false, authorizations: false, site: false, users: false, backup: false
   }
 };
 
@@ -77,6 +79,7 @@ function cleanStore(s) {
     s[k] ??= [];
     check(Array.isArray(s[k]), "Formato de datos no compatible.");
   }
+  s.ledger ??= [];
   s.settings ??= {};
   delete s.settings.authorizationPin;
   s.authTokens = [];
@@ -103,9 +106,10 @@ function visibleLog(user, e) {
 function cashTotals(s, cashId) {
   let sold = 0, spent = 0, efectivo = 0, tarjeta = 0, transferencia = 0;
   for (const sale of s.sales) {
-    if (sale.cashId !== cashId || sale.status === "cancelada") continue;
-    sold += sale.total;
+    if (sale.status==="cancelada") continue;
     for (const p of salePayments(sale)) {
+      if ((p.drawerId||sale.cashId)!==cashId) continue;
+      sold+=p.amount;
       if (p.method === "efectivo") efectivo += p.amount;
       if (p.method === "tarjeta") tarjeta += p.amount;
       if (p.method === "transferencia") transferencia += p.amount;
@@ -122,6 +126,7 @@ function project(s, control, u, now) {
   const tokens = activeTokens(s,control,now).filter(t => t.target === u.id || t.createdBy === u.id);
   if (manager(u)) {
     const result = {...s, authTokens:tokens};
+    if (!allowed(u,"treasury")) delete result.ledger;
     if (!allowed(u,"backup")) result.backups = [];
     if (!allowed(u,"users")) result.users = s.users.map(x => x.id === u.id ? x : fields(x,["id","name","role","access","active"]));
     return result;
@@ -423,7 +428,7 @@ function charge(s, u, cmd, ctx, cash, auth) {
   const total = items.reduce((a,i)=>a+i.subtotal,0);
   check(validAmount(cmd.total) && Math.abs(total-cmd.total)<0.00001 && paid+1e-8>=total,"Cambió el precio. Revisa el total antes de cobrar.");
   const time = historical ? cmd.time : nowTime();
-  const payment = {method,amount:total,paid,change:paid-total,time};
+  const payment = {method,chargeDate:historical?cmd.date:today(),amount:total,paid,change:paid-total,time};
   if (existing) {
     const sale = existing;
     sale.payments = [...salePayments(sale),payment];
@@ -449,6 +454,8 @@ function reverseSale(s,u,cmd,ctx,auth) {
   const cancel=cmd.kind==="cancel";
   check(allowed(u,"sales") && sale && (manager(u) || (!cancel && sale.userId===u.id && sale.date===today())));
   check(sale.status!=="cancelada" && cmd.expected === (sale.updatedAt || sale.createdAt || sale.total),"La venta cambió. Revisa el detalle.");
+  if(cancel && s.ledger.some(e=>e.type==="settle"&&e.lines.some(p=>p.key.startsWith(sale.id+"#"))&&!s.ledger.some(r=>r.ref===e.id)))
+    throw new PosError("Tarjeta depositada. Registra una devolución para conservar el depósito y la comisión.");
   const detail=[];
   const selected = cancel ? sale.items.map((line,i)=>[i,line.qty-(line.returnedQty||0)]).filter(pair=>pair[1]>0) : cmd.selected;
   check(Array.isArray(selected) && (cancel || selected.length));
@@ -483,7 +490,9 @@ function reverseSale(s,u,cmd,ctx,auth) {
     const payments=salePayments(sale);
     const available=payments.filter(p=>p.method===cmd.method).reduce((n,p)=>n+p.amount,0);
     check(available+1e-8>=totalReturned,"Elige una forma de pago con saldo suficiente o divide la devolución.");
-    sale.payments=[...payments,{method:cmd.method,amount:-totalReturned,paid:-totalReturned,change:0,time:nowTime(),returnId:record.id}];
+    const previous=s.cashRegisters.find(c=>c.id===sale.cashId);
+    const drawer=cmd.method==="efectivo"&&previous?.status!=="abierta"?cashOf(s,u.id):null;
+    sale.payments=[...payments,{method:cmd.method,refundDate:today(),drawerId:drawer?.id,amount:-totalReturned,paid:-totalReturned,change:0,time:nowTime(),returnId:record.id}];
     sale.total=Math.max(0,sale.total-totalReturned);
     sale.status="parcialmente devuelta";
     s.returns.unshift({...record,totalReturned,detail,method:cmd.method});
@@ -518,6 +527,10 @@ function edit(s,u,cmd,ctx,result) {
       else delete row.authUserId;
       check(/^[a-z0-9._-]{3,40}$/i.test(row.username) && row.authEmail?.includes("@"),"Revisa el usuario y su correo.");
       check(!s.users.some(x=>x.id!==row.id && (x.username.toLowerCase()===row.username.toLowerCase() || x.authEmail.toLowerCase()===row.authEmail.toLowerCase())),"Usuario o correo duplicado.");
+      if (!master(u)) {
+        row.access??={};
+        row.access.treasury=old?.role===row.role ? allowed(old,"treasury") : row.role==="supervisor";
+      }
       if (old?.username!==row.username || old?.authEmail!==row.authEmail) result.alias = {username:row.username.toLowerCase(),email:row.authEmail.toLowerCase(),previous:old?.authEmail};
     }
     if (table==="products") {
@@ -539,13 +552,13 @@ async function execute(db, identity, cmd, clock = Date.now) {
   check(cmd && typeof cmd.kind === "string");
   const kind=cmd.kind;
   for (let attempt=0;attempt<5;attempt++) {
-    const {doc,control,rev} = await db.read();
+    const {doc,control,rev,slim} = await db.read();
     let s=cleanStore(doc);
     const u=actorOf(s,identity);
     const now=clock();
     const ctx=transactContext(s,u,now);
     const {today,nowTime,nowIso,log}=ctx;
-    const reply=(version,extra={})=>({version,now,userId:u.id,day:today(),state:project(s,control,u,now),...extra});
+    const reply=(version,extra={})=>({version,now,userId:u.id,day:today(),...(slim?{base:rev,delta:project(s,control,u,now)}:{state:project(s,control,u,now)}),...extra});
     if (kind==="read") return reply(rev);
     if (kind==="list" || kind==="download") {
       check(allowed(u,"backup"));
@@ -556,6 +569,7 @@ async function execute(db, identity, cmd, clock = Date.now) {
     check(typeof cmd.requestId==="string" && /^[a-zA-Z0-9-]{8,100}$/.test(cmd.requestId));
     const key=u.id+":"+cmd.requestId;
     if (control.processed?.includes(key)) return reply(rev,{duplicate:true});
+    if(kind==="finance") check(cmd.version===rev,"Hay cambios recientes. Actualiza los saldos antes de confirmar.");
     if (["edit","restore"].includes(kind)) check(cmd.version===rev,"Hay cambios más recientes. Vuelve a abrir el registro para editarlos.");
     control.tokens=activeTokens(s,control,now);
     control.attempts ??= {};
@@ -584,6 +598,17 @@ async function execute(db, identity, cmd, clock = Date.now) {
     }
     const cash=cashOf(s,u.id);
     switch(kind) {
+      case "finance": {
+        check(manager(u)&&allowed(u,"treasury"));
+        let entry;
+        try {
+          entry=globalThis.CH7Finance.validate(s,cmd,{id:makeId("fin"),date:today(),time:nowTime(),createdAt:nowIso(),userId:u.id});
+        } catch(error){throw new PosError(error.message);}
+        changes.finance=entry;
+        s.ledger.unshift(entry);
+        log("tesoreria","ledger",entry.id,globalThis.CH7Finance.types[entry.type]+" · "+entry.reason);
+        break;
+      }
       case "login":
       case "logout":
         if (kind==="logout") check(!cash,"Debes cerrar caja antes de salir.");
@@ -655,6 +680,7 @@ async function execute(db, identity, cmd, clock = Date.now) {
         check(master(u));
         const restored=cleanStore(cmd.data);
         check(master(actorOf(restored,identity)));
+        check(JSON.stringify(restored.ledger)===JSON.stringify(s.ledger),"El respaldo corresponde a otra revisión de Tesorería. Requiere conciliación previa.");
         s=restored;
         control.tokens=[];
         transactContext(s,u,now).log("restauracion","backups","manual","Restauró un respaldo");
