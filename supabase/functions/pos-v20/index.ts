@@ -64,7 +64,7 @@ Deno.serve(async request=>{
     const cmd=await request.json();
     // Auth ya verificó la firma y la identidad. También se rechazan sesiones
     // anteriores a un cierre administrativo aunque su token aún no haya vencido.
-    let previous:Row={};
+    let previous:Row={}, summary:Row|undefined;
     const checkedDb={...db,
     commit:(expected:number,doc:Row,control:Row,changes:Row)=>{
       const complete=cmd.kind==="restore";
@@ -73,12 +73,15 @@ Deno.serve(async request=>{
       // Se persiste en la misma transacción que el folio y la revisión.
       delete control.lastUpdate;
       if(!complete&&!patch.users&&!patch.products?.some((p:Row)=>!p.active)) {
-        const update={revision:expected+1,products:patch.products||[],movements:patch.movements||[],operationLog:patch.operationLog||[]};
+        const update={revision:expected+1,products:patch.products||[],movements:patch.movements||[],operationLog:patch.operationLog||[],
+          saleIds:(patch.sales||[]).map((sale:Row)=>sale.id),ledgerChanged:!!changes.finance};
+        summary=update;
         if(JSON.stringify(update).length<=32768)control.lastUpdate=update;
       }
       return database("rpc/pos_v21_commit",{expected,patch,control,changes,complete});
     },
     async read(){
+      summary=undefined;
       const slim=["sale","history","append","refund","cancel","close","open","issue","revoke","expense","finance","logout","pin","edit"].includes(cmd.kind)
         && cmd.event?.tableName!=="users" && Number.isSafeInteger(cmd.base) && cmd.base>=0;
       let ids:string[]=[];
@@ -96,6 +99,7 @@ Deno.serve(async request=>{
         const last=row.control?.lastUpdate;
         if(cmd.baseDay!==day||last?.revision!==row.rev)row=await read(null);
         else {
+          summary=last;
           row.doc.products=last.products;
           row.doc.operationLog=last.operationLog;
           row.doc.movements=last.movements;
@@ -116,7 +120,17 @@ Deno.serve(async request=>{
     const result=await execute(checkedDb,identity,cmd);
     // execute aplica la proyección por rol y día también a lecturas parciales.
     if(cmd.kind==="read"&&result.delta) result.base=cmd.since;
-    return send(result);
+    // Reducir únicamente la vista ya filtrada del actor. Los clientes antiguos
+    // siguen recibiendo todos los campos que esperan. Nunca enviar ids privados.
+    const reply:Row=result;
+    if(cmd.protocol===23&&reply.delta&&summary?.revision===reply.version&&
+       Array.isArray(summary.saleIds)&&typeof summary.ledgerChanged==="boolean"){
+      const changed=new Set(summary.saleIds);
+      reply.delta.sales=reply.delta.sales.filter((sale:Row)=>changed.has(sale.id));
+      if(!summary.ledgerChanged)delete reply.delta.ledger;
+      reply.compact=true;
+    }
+    return send(reply);
   } catch(e) {
     if(e instanceof PosError) return send({error:e.message},e.message==="Cuenta sin acceso."?403:200);
     return send({error:"No se pudo confirmar la operación."},503);
