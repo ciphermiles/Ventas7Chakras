@@ -296,3 +296,19 @@ td .actions { min-width:8rem; }
 #view-root .toolbar select{max-width:100%}
 #view-root input[data-pick]{width:1.4rem;height:1.4rem}
 #finance-form .grid{min-width:0}
+
+.period-net .money-cards{grid-template-columns:repeat(3,minmax(0,1fr))}
+.period-net .metric:nth-child(2){border-left-color:#c76d25}
+.period-net .metric:last-child{background:#effaf6;color:#125746}
+.period-net .net-cash .metric:last-child{background:#135946;color:#fff}
+.period-net .net-cash .metric:last-child span{color:#e3fff3}
+.spending-report .expense-sum{font-size:1.25rem;color:#98451e;font-variant-numeric:tabular-nums}
+.spending-report .table-wrap{max-height:min(48vh,30rem);overflow:auto}
+.spending-report td:last-child{font-weight:700;font-variant-numeric:tabular-nums}
+.spending-report td{overflow-wrap:anywhere}
+@media(max-width:46rem){
+ .period-net .money-cards{grid-template-columns:1fr;gap:.35rem}
+ .period-net .metric{grid-template-columns:minmax(0,1fr) minmax(0,auto);padding:.65rem;align-items:center}
+ .period-net .metric strong{text-align:right;min-width:0}
+ .spending-report .table-wrap{max-height:none}
+}

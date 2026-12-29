@@ -3,31 +3,92 @@ const fin=globalThis.CH7Finance;
 const mx=n=>money.format(n/100);
 const feeText=n=>(n/100).toFixed(2)+"%";
 const accountOptions=()=>Object.entries(fin.accounts).map(([k,v])=>`<option value="${k}">${v}</option>`).join("");
+// Los importes de caja vienen en pesos. Tesorería ya usa centavos y registra
+// contrapartidas con signo. La misma selección alimenta el resumen y el detalle.
+function expenseRows(filter={}) {
+  const include=e=>(!filter.from||e.date>=filter.from)&&(!filter.to||e.date<=filter.to)&&
+    (!filter.user||filter.user===e.userId)&&(!filter.cashId||filter.cashId===e.cashId);
+  const personal=currentUser()?.role==="vendedor";
+  const cash=personal?visibleExpenses():state.expenses;
+  const list=cash.filter(include).map(e=>({...e,source:"Caja · efectivo",account:"cash",value:fin.cents(e.amount)}));
+  if(!personal){
+    const byId=new Map(state.ledger.map(e=>[e.id,e]));
+    for(const e of state.ledger){
+      if(!e.spent||!include(e))continue;
+      const origin=e.type==="reverse"?byId.get(e.ref):e;
+      const account=e.cashSpent?"cash":origin?.delta?.owner?"owner":"bank";
+      const source=origin?.type==="allocation"?"Corte · efectivo":fin.accounts[account];
+      const parts=origin?.parts;
+      const split=parts?["rent","payroll","expense"].filter(k=>parts[k]).map(k=>splitNames[k]+" "+mx(parts[k])).join(" · "):"";
+      const description=[e.type==="reverse"?"Reversión":"",e.reason,split,e.reference].filter(Boolean).join(" · ");
+      list.push({...e,source,account,description,value:e.spent});
+    }
+  }
+  return list.sort((a,b)=>String(b.date).localeCompare(String(a.date))||String(b.createdAt||b.time).localeCompare(String(a.createdAt||a.time)));
+}
+function financialView(filter) {
+  const f=fin.summarize(state,filter);
+  f.expenseRows=expenseRows(filter);
+  return f;
+}
+function expenseReport(rows,title="Reporte de gastos",limit=0) {
+  const totals={cash:0,bank:0,owner:0};
+  for(const row of rows) totals[row.account]+=row.value;
+  const total=totals.cash+totals.bank+totals.owner;
+  const items=limit?rows.slice(0,limit):rows;
+  const split=Object.entries({cash:"Efectivo",bank:"Banco",owner:"Resguardo"}).filter(([key])=>totals[key])
+    .map(([key,label])=>label+" "+mx(totals[key])).join(" · ");
+  return `<section class="panel spending-report">
+    <div class="split"><h2>${title}</h2><strong class="expense-sum">${mx(total)}</strong></div>
+    ${rows.length?`<p class="hint">${rows.length} ${rows.length===1?"movimiento":"movimientos"} · ${split||"Gastos compensados"}. Ya incluidos en el cálculo.</p>
+      ${moneyTable(["Fecha y hora","Concepto","Origen","Responsable","Importe"],items.map(e=>[
+        escapeHtml([e.date,e.time].filter(Boolean).join(" · ")),escapeHtml(e.description||"Gasto"),escapeHtml(e.source),
+        escapeHtml(userName(e.userId)),mx(e.value)]))}
+      ${rows.length>items.length?`<p class="hint">Últimos ${limit} movimientos. Consulta el detalle completo en Reportes.</p>`:""}`:'<p class="hint">Sin gastos en esta selección.</p>'}
+  </section>`;
+}
+function periodCards(t,label){
+  const available=t.efectivo+t.credited+t.transferencia-t.spent;
+  return `<section class="panel period-net">
+    <div class="split"><h2>${label}</h2><span class="badge">Sin fondo de apertura</span></div>
+    <div class="money-cards net-cash">
+      ${metric("Efectivo cobrado",mx(t.efectivo))}
+      ${metric("Gastos en efectivo",mx(t.cashSpent))}
+      ${metric("Efectivo libre",mx(t.efectivo-t.cashSpent))}
+    </div>
+    <div class="money-cards">
+      ${metric("Cobros ya disponibles",mx(t.efectivo+t.credited+t.transferencia))}
+      ${metric("Gastos totales",mx(t.spent))}
+      ${metric("Efectivo y banco tras gastos",mx(available))}
+    </div>
+    <p class="hint">El efectivo libre excluye el fondo, las tarjetas y las transferencias. Los cobros disponibles incluyen efectivo, tarjeta depositada y transferencias. Tarjeta pendiente de depósito · ${mx(t.pending)}.</p>
+  </section>`;
+}
 function balanceCards(data) {
   const {balances:b,sum,matched}=data;
   const counts=state.ledger?.filter(e=>e.type==="count"&&!data.reversed.has(e.id))||[];
   const funds=state.cashRegisters.filter(c=>c.status==="abierta").reduce((n,c)=>n+fin.cents(c.initialAmount),0);
   return `<div class="money-cards">
-    ${metric("Efectivo libre · sucursal",mx(b.cash))}
+    ${metric("Efectivo en sucursal · acumulado",mx(b.cash))}
     ${metric("Saldo en cuenta",mx(b.bank))}
     ${metric("Total disponible",mx(b.cash+b.bank+b.owner))}
     ${metric("Pendiente de depósito",mx(sum.pending))}
     ${metric("Resguardo del dueño",mx(b.owner))}
     ${metric("Fondo en cajas abiertas",mx(funds))}
-  </div><p class="hint">Acumulado desde el primer registro. Incluye resguardo, excluye fondo y depósitos pendientes.
+  </div><p class="hint">Efectivo histórico ${mx(sum.efectivo)} menos gastos en efectivo ${mx(sum.cashSpent)} = ${mx(sum.efectivo-sum.cashSpent)} antes de movimientos de Tesorería. Gastos acumulados de todos los orígenes · ${mx(sum.spent)}.</p><p class="hint">Acumulado desde el primer registro. Incluye resguardo, excluye fondo y depósitos pendientes.
   ${Object.keys(fin.accounts).some(a=>!counts.some(e=>e.account===a))?"Saldos estimados hasta completar los cuadres iniciales. Confirma primero los depósitos históricos.":""}</p>`;
 }
-function incomeCards(t) {
+function incomeCards(t,detail=false) {
   return `<div class="money-cards">
-    ${metric("Efectivo cobrado",mx(t.efectivo))}${metric("Gastos en efectivo",mx(t.cashSpent))}${metric("Efectivo libre generado",mx(t.efectivo-t.cashSpent))}
+    ${detail?"":metric("Efectivo cobrado",mx(t.efectivo))+metric("Gastos en efectivo",mx(t.cashSpent))+metric("Efectivo libre generado",mx(t.efectivo-t.cashSpent))}
     ${metric("Tarjeta bruta",mx(t.tarjeta))}${metric("Comisiones",mx(t.fee))}${metric("Tarjeta neta",mx(t.tarjeta-t.fee))}
-    ${metric("Transferencias",mx(t.transferencia))}${metric("Gastos totales",mx(t.spent))}${metric("Generado después de gastos y comisiones",mx(t.gross-t.spent-t.fee))}
+    ${metric("Transferencias",mx(t.transferencia))}${detail?metric("Tarjeta depositada",mx(t.credited)):metric("Gastos totales",mx(t.spent))}${metric("Generado con pendientes, tras gastos y comisiones",mx(t.gross-t.spent-t.fee))}
     ${t.other?metric("Sin desglose",mx(t.other)):""}
   </div>`;
 }
 function teamSummary() {
   if(!canAccess("treasury"))return "";
-  return `<section class="panel"><div class="split"><h2>Dinero disponible</h2><button class="ghost" onclick="currentView='treasury';render()">Tesorería</button></div>${balanceCards(fin.summarize(state))}</section>`;
+  return `<section class="panel"><div class="split"><h2>Saldo acumulado · todo el historial</h2><button class="ghost" onclick="currentView='treasury';render()">Tesorería</button></div>${balanceCards(fin.summarize(state))}</section>`;
 }
 function personalSummary(sales,expenses){
   if(!canAccess("sales"))return "";
@@ -183,7 +244,7 @@ function dailyReport(f){
   const method=document.querySelector("#by-pay").value;
   const rows=[...f.daily.entries()].sort(([a],[b])=>b.localeCompare(a)).map(([d,t])=>[escapeHtml(d),mx(t.efectivo),mx(t.cashSpent),mx(t.efectivo-t.cashSpent),mx(t.tarjeta),mx(t.fee),mx(t.tarjeta-t.fee),mx(t.transferencia),mx(t.spent),mx(t.gross-t.fee-t.spent)]);
   const matches=method?f.sales.flatMap(v=>fin.payments(v).filter(p=>p.method===method).map(p=>[escapeHtml(v.date),escapeHtml(v.ticketFolio||v.id),escapeHtml(userName(v.userId)),money.format(p.amount)])):[];
-  return `${incomeCards(f.sum)}
+  return `${incomeCards(f.sum,true)}
   ${method?`<section class="panel"><h2>${fin.methods[method]} · ${mx(f.sum[method])}</h2>${moneyTable(["Fecha","Folio","Usuario","Cobro"],matches)}</section>`:""}
   <details class="panel"><summary>Resumen por fecha</summary>${moneyTable(["Día","Efectivo","Gasto efectivo","Libre","Tarjeta","Comisión","Tarjeta neta","Transferencia","Gastos","Generado"],rows)}</details>
   <p class="hint">Los totales incluyen todos los métodos. El selector de cobros desglosa solo el método elegido. Ventas netas de devoluciones por fecha de la nota, sin incluir fondos ni retiros. Los gastos de Tesorería sin caja solo se incluyen al consultar todas las cajas.</p>`;
